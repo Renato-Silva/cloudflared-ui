@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>cloudflared-ui</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><path fill='%23f6821f' d='M24 13a8 8 0 0 0-15.4-2.6A6 6 0 0 0 9 22h15a4.5 4.5 0 0 0 0-9z'/></svg>">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- Login -->
+  <div id="login" class="login hidden">
+    <form id="login-form" class="login-card">
+      <div class="brand"><span class="logo"></span> cloudflared<b>-ui</b></div>
+      <label>Password<input type="password" id="login-password" autocomplete="current-password" autofocus required></label>
+      <div id="login-error" class="error-text"></div>
+      <button class="btn primary" type="submit">Sign in</button>
+    </form>
+  </div>
+
+  <!-- App -->
+  <div id="app" class="app hidden">
+    <aside class="sidebar">
+      <div class="brand"><span class="logo"></span> cloudflared<b>-ui</b></div>
+      <nav>
+        <a href="#overview" data-view="overview">Overview</a>
+        <a href="#services" data-view="services">Services</a>
+        <a href="#tunnel" data-view="tunnel">Tunnel &amp; token</a>
+        <a href="#settings" data-view="settings">Settings</a>
+        <a href="#logs" data-view="logs">Logs</a>
+        <a href="#config" data-view="config">Generated config</a>
+      </nav>
+      <div class="sidebar-foot">
+        <div id="side-status" class="side-status"></div>
+        <button id="logout" class="btn ghost small hidden">Sign out</button>
+      </div>
+    </aside>
+
+    <main>
+      <div id="pending" class="pending hidden">
+        <div>
+          <strong>Unapplied changes.</strong>
+          <span id="pending-detail">Apply to write the config and restart cloudflared.</span>
+        </div>
+        <button id="apply-btn" class="btn primary">Apply changes</button>
+      </div>
+      <div id="validation" class="validation hidden"></div>
+
+      <!-- Overview -->
+      <section id="view-overview" class="view">
+        <header class="view-head"><h1>Overview</h1>
+          <div class="actions"><button class="btn" id="restart-btn">Restart cloudflared</button></div>
+        </header>
+        <div class="cards">
+          <div class="card"><div class="card-label">Container</div><div id="ov-container" class="card-value">—</div><div id="ov-container-sub" class="card-sub"></div></div>
+          <div class="card"><div class="card-label">Edge connections</div><div id="ov-conn" class="card-value">—</div><div id="ov-conn-sub" class="card-sub"></div></div>
+          <div class="card"><div class="card-label">Tunnel</div><div id="ov-tunnel" class="card-value mono">—</div><div id="ov-tunnel-sub" class="card-sub"></div></div>
+          <div class="card"><div class="card-label">Services</div><div id="ov-rules" class="card-value">—</div><div id="ov-rules-sub" class="card-sub"></div></div>
+        </div>
+        <h2>Published services</h2>
+        <div id="ov-services" class="ov-services"></div>
+      </section>
+
+      <!-- Services -->
+      <section id="view-services" class="view">
+        <header class="view-head"><h1>Services</h1>
+          <div class="actions">
+            <button class="btn" id="dns-sync-btn" title="Create missing CNAME records for all hostnames">Sync DNS</button>
+            <button class="btn primary" id="add-rule-btn">+ Add service</button>
+          </div>
+        </header>
+        <p class="hint">Rules are matched top to bottom; the first match wins. Put more specific rules (with paths) above general ones.</p>
+        <div class="table-wrap">
+          <table class="rules">
+            <thead><tr><th class="col-order"></th><th class="col-on">On</th><th>Public hostname</th><th>Service</th><th>DNS</th><th class="col-act"></th></tr></thead>
+            <tbody id="rules-body"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Tunnel -->
+      <section id="view-tunnel" class="view">
+        <header class="view-head"><h1>Tunnel &amp; token</h1></header>
+        <div class="panel" id="tunnel-current"></div>
+        <div class="panel">
+          <h3 id="token-form-title">Set tunnel token</h3>
+          <p class="hint">Paste the token from <em>Zero Trust → Networks → Tunnels → your tunnel → Install connector</em>
+            (the long string after <code>--token</code>; pasting the whole command works too), or the contents of a
+            <code>&lt;tunnel-id&gt;.json</code> credentials file from <code>cloudflared tunnel create</code>.</p>
+          <form id="token-form">
+            <textarea id="token-input" rows="4" placeholder="eyJhIjoi…" spellcheck="false" required></textarea>
+            <div class="form-actions"><button class="btn primary" type="submit">Save token</button></div>
+          </form>
+        </div>
+      </section>
+
+      <!-- Settings -->
+      <section id="view-settings" class="view">
+        <header class="view-head"><h1>Settings</h1></header>
+        <form id="settings-form">
+          <div class="panel">
+            <h3>Ingress management mode</h3>
+            <label class="radio"><input type="radio" name="mode" value="local">
+              <span><b>Local</b>: ingress rules go into <code>config.yml</code> and cloudflared is restarted on apply.
+                Use this for tunnels created with <code>cloudflared tunnel create</code>.</span></label>
+            <label class="radio"><input type="radio" name="mode" value="remote">
+              <span><b>Remote</b>: ingress rules are pushed to Cloudflare through the API and take effect immediately, with no restart.
+                <b>Required for tunnels created in the dashboard</b>, because their remote config overrides local ingress. Needs an API token.</span></label>
+            <div id="mode-hint" class="hint"></div>
+          </div>
+
+          <div class="panel">
+            <h3>Cloudflare API</h3>
+            <p class="hint">Optional in local mode; used for automatic DNS records and remote mode.
+              Create a token at <em>My Profile → API Tokens</em> with: <code>Account · Cloudflare Tunnel · Edit</code>,
+              <code>Zone · DNS · Edit</code> and <code>Zone · Zone · Read</code>.</p>
+            <div class="row">
+              <label class="grow">API token <input type="password" name="cfApiToken" autocomplete="off" placeholder="unchanged"></label>
+              <button class="btn" type="button" id="verify-btn">Verify</button>
+              <button class="btn ghost" type="button" id="clear-api-btn">Clear</button>
+            </div>
+            <div id="verify-result" class="hint"></div>
+            <label class="check"><input type="checkbox" name="autoDns"> Create missing DNS records (proxied CNAME → tunnel) on apply</label>
+          </div>
+
+          <div class="panel">
+            <h3>cloudflared</h3>
+            <div class="grid2">
+              <label>Log level
+                <select name="loglevel"><option>debug</option><option>info</option><option>warn</option><option>error</option><option>fatal</option></select></label>
+              <label>Edge protocol
+                <select name="protocol"><option value="auto">auto</option><option value="quic">quic</option><option value="http2">http2</option></select></label>
+              <label>Catch-all service <small>(when no rule matches)</small>
+                <input name="catchAll" list="service-examples" spellcheck="false"></label>
+            </div>
+            <label class="check"><input type="checkbox" name="warpRouting"> Enable WARP routing (private network access)</label>
+          </div>
+
+          <div class="panel">
+            <h3>Default origin settings <small>(applies to all services unless overridden)</small></h3>
+            <div class="grid2">
+              <label>Connect timeout (s)<input type="number" min="0" name="or.connectTimeout"></label>
+              <label>Keep-alive timeout (s)<input type="number" min="0" name="or.keepAliveTimeout"></label>
+            </div>
+            <label class="check"><input type="checkbox" name="or.noTLSVerify"> Skip TLS verification for HTTPS origins</label>
+            <label class="check"><input type="checkbox" name="or.http2Origin"> Use HTTP/2 to origins</label>
+          </div>
+          <div class="form-actions"><button class="btn primary" type="submit">Save settings</button></div>
+        </form>
+      </section>
+
+      <!-- Logs -->
+      <section id="view-logs" class="view">
+        <header class="view-head"><h1>Logs</h1>
+          <div class="actions">
+            <input id="log-filter" placeholder="Filter…" class="small-input">
+            <select id="log-tail"><option>200</option><option selected>500</option><option>2000</option></select>
+            <label class="check inline"><input type="checkbox" id="log-follow" checked> Follow</label>
+            <button class="btn" id="log-refresh">Refresh</button>
+          </div>
+        </header>
+        <pre id="logs" class="logs"></pre>
+      </section>
+
+      <!-- Config -->
+      <section id="view-config" class="view">
+        <header class="view-head"><h1>Generated config</h1>
+          <div class="actions"><button class="btn" id="copy-config">Copy</button></div></header>
+        <p class="hint">What will be written to <code>config.yml</code> on apply. The credentials file is written next to it.</p>
+        <pre id="config-yml" class="code"></pre>
+        <div id="remote-wrap" class="hidden">
+          <h2>Remote configuration (pushed to Cloudflare)</h2>
+          <pre id="config-remote" class="code"></pre>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Rule dialog -->
+  <dialog id="rule-dialog">
+    <form id="rule-form" method="dialog">
+      <h2 id="rule-title">Add service</h2>
+      <div class="grid2">
+        <label>Public hostname<input name="hostname" placeholder="app.example.com" spellcheck="false" autocapitalize="off"></label>
+        <label>Path <small>(regex, optional)</small><input name="path" placeholder="^/api" spellcheck="false"></label>
+      </div>
+      <label>Service<input name="service" placeholder="http://my-app:8080" list="service-examples" spellcheck="false" required></label>
+      <p class="hint">Containers on the same Docker network as cloudflared are reachable by container name, e.g. <code>http://jellyfin:8096</code>.
+        Use <code>http://host.docker.internal:PORT</code> or the host's LAN IP for services on the host.</p>
+      <label>Note<input name="note" placeholder="optional description"></label>
+      <label class="check"><input type="checkbox" name="enabled" checked> Enabled</label>
+
+      <details>
+        <summary>Origin settings</summary>
+        <label class="check"><input type="checkbox" name="or.noTLSVerify"> No TLS verify <small>(self-signed HTTPS origin)</small></label>
+        <label class="check"><input type="checkbox" name="or.http2Origin"> HTTP/2 to origin</label>
+        <label class="check"><input type="checkbox" name="or.disableChunkedEncoding"> Disable chunked encoding <small>(some WSGI servers)</small></label>
+        <div class="grid2">
+          <label>HTTP Host header<input name="or.httpHostHeader" spellcheck="false"></label>
+          <label>Origin server name (SNI)<input name="or.originServerName" spellcheck="false"></label>
+          <label>Connect timeout (s)<input type="number" min="0" name="or.connectTimeout"></label>
+          <label>CA pool path<input name="or.caPool" placeholder="/etc/cloudflared/ca.pem" spellcheck="false"></label>
+        </div>
+      </details>
+      <details>
+        <summary>Cloudflare Access enforcement</summary>
+        <p class="hint">Make cloudflared reject requests without a valid Access JWT for this application.</p>
+        <div class="grid2">
+          <label>Team name<input name="access.teamName" placeholder="myteam" spellcheck="false"></label>
+          <label>Application AUD tag<input name="access.audTag" spellcheck="false"></label>
+        </div>
+      </details>
+
+      <div id="rule-error" class="error-text"></div>
+      <div class="form-actions">
+        <button class="btn ghost" value="cancel" formnovalidate>Cancel</button>
+        <button class="btn primary" id="rule-save" value="save">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Apply results -->
+  <dialog id="result-dialog">
+    <h2 id="result-title">Apply</h2>
+    <ul id="result-steps" class="steps"></ul>
+    <div class="form-actions"><button class="btn primary" onclick="this.closest('dialog').close()">Close</button></div>
+  </dialog>
+
+  <datalist id="service-examples">
+    <option value="http://localhost:80"></option>
+    <option value="https://localhost:443"></option>
+    <option value="tcp://localhost:5432"></option>
+    <option value="ssh://localhost:22"></option>
+    <option value="rdp://localhost:3389"></option>
+    <option value="http_status:404"></option>
+    <option value="hello_world"></option>
+  </datalist>
+
+  <div id="toasts" class="toasts"></div>
+  <script src="app.js"></script>
+</body>
+</html>

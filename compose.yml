@@ -1,0 +1,27 @@
+services:
+  cloudflared:
+    container_name: cloudflared
+    image: dhi.io/cloudflared:2026
+    restart: unless-stopped
+    command: tunnel --no-autoupdate --config /etc/cloudflared/config.yml run
+    volumes:
+      - /opt/cloudflared:/etc/cloudflared:ro
+
+  cloudflared-ui:
+    container_name: cloudflared-ui
+    build: .
+    restart: unless-stopped
+    depends_on:
+      - cloudflared
+    ports:
+      - "8080:8080"            # use "127.0.0.1:8080:8080" to keep it local-only
+    environment:
+      UI_PASSWORD: change-me   # required in practice: the UI holds your tunnel secret
+      CLOUDFLARED_CONTAINER: cloudflared
+      METRICS_URL: http://cloudflared:2000
+      # CLOUDFLARED_UID: 65532 # owner for generated files (the hardened image's non-root user)
+      # CLOUDFLARED_GID: 65532
+    volumes:
+      - /opt/cloudflared:/etc/cloudflared        # same dir as cloudflared, but read-write
+      - ./data:/data                             # UI state (rules, token, API token)
+      - /var/run/docker.sock:/var/run/docker.sock  # to restart cloudflared and read its logs

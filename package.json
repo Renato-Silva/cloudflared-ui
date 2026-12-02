@@ -1,0 +1,16 @@
+{
+  "name": "cloudflared-ui",
+  "version": "1.0.0",
+  "description": "Web UI to manage a cloudflared tunnel: token, ingress services, DNS, restarts and logs",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "yaml": "^2.6.0"
+  }
+}
