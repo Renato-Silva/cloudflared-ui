@@ -19,7 +19,6 @@ docker compose up -d --build
 
 ### Option B: use the prebuilt image from GitHub Container Registry
 
-In the examples below, replace `YOUR_GITHUB_USER` with your GitHub user or org.
 
 **docker compose**: replace `build: .` in `compose.yml` with the image:
 
@@ -35,7 +34,7 @@ services:
 
   cloudflared-ui:
     container_name: cloudflared-ui
-    image: ghcr.io/YOUR_GITHUB_USER/cloudflared-ui:latest
+    image: ghcr.io/renato-silva/cloudflared-ui:latest
     restart: unless-stopped
     depends_on: [cloudflared]
     ports:
@@ -67,7 +66,7 @@ docker run -d --name cloudflared-ui --network cloudflared --restart unless-stopp
   -v /opt/cloudflared:/etc/cloudflared \
   -v cloudflared-ui-data:/data \
   -v /var/run/docker.sock:/var/run/docker.sock \
-  ghcr.io/YOUR_GITHUB_USER/cloudflared-ui:latest
+  ghcr.io/renato-silva/cloudflared-ui:latest
 ```
 
 Open `http://<host>:8080` and log in with `UI_PASSWORD`. On first start, any existing
@@ -89,7 +88,7 @@ The repo includes `.github/workflows/docker.yml`. It builds `linux/amd64` + `lin
 
 ```sh
 git init && git add . && git commit -m "Initial commit"
-git remote add origin git@github.com:YOUR_GITHUB_USER/cloudflared-ui.git
+git remote add origin git@github.com:Renato-Silva/cloudflared-ui.git
 git push -u origin main
 # release a version:
 git tag v1.0.0 && git push --tags
@@ -101,17 +100,17 @@ or log in on the server before pulling:
 
 ```sh
 # token: GitHub → Settings → Developer settings → Personal access tokens, scope: read:packages
-echo "$GHCR_TOKEN" | docker login ghcr.io -u YOUR_GITHUB_USER --password-stdin
+echo "$GHCR_TOKEN" | docker login ghcr.io -u Renato-Silva --password-stdin
 ```
 
 ### Manually from your machine
 
 ```sh
 # token needs the write:packages scope
-echo "$GHCR_TOKEN" | docker login ghcr.io -u YOUR_GITHUB_USER --password-stdin
+echo "$GHCR_TOKEN" | docker login ghcr.io -u Renato-Silva --password-stdin
 
-docker build -t ghcr.io/YOUR_GITHUB_USER/cloudflared-ui:latest .
-docker push ghcr.io/YOUR_GITHUB_USER/cloudflared-ui:latest
+docker build -t ghcr.io/renato-silva/cloudflared-ui:latest .
+docker push ghcr.io/renato-silva/cloudflared-ui:latest
 ```
 
 This builds for your machine's architecture only. For a Raspberry Pi / ARM server from an x86 PC, use the

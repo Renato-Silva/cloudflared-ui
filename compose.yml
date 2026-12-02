@@ -9,7 +9,8 @@ services:
 
   cloudflared-ui:
     container_name: cloudflared-ui
-    build: .
+    image: ghcr.io/renato-silva/cloudflared-ui:latest
+    build: .                 # remove to always use the published image
     restart: unless-stopped
     depends_on:
       - cloudflared
