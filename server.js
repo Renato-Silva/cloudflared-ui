@@ -3,6 +3,9 @@
 // are written into CLOUDFLARED_DIR, which the cloudflared container mounts read-only.
 
 import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
+import { Resolver } from 'node:dns/promises';
 import fs from 'node:fs/promises';
 import { existsSync, createReadStream } from 'node:fs';
 import path from 'node:path';
@@ -321,7 +324,7 @@ async function listZones() {
   const zones = [];
   for (let page = 1; page < 50; page++) {
     const j = await cf('GET', `/zones?per_page=50&page=${page}`);
-    zones.push(...j.result.map((z) => ({ id: z.id, name: z.name })));
+    zones.push(...j.result.map((z) => ({ id: z.id, name: z.name, accountId: z.account?.id })));
     if (page >= (j.result_info?.total_pages || 1)) break;
   }
   zoneCache = { at: Date.now(), zones };
@@ -339,7 +342,11 @@ async function dnsCheck(hostname, create) {
   const target = `${state.tunnel.tunnelId}.cfargotunnel.com`;
   try {
     const zone = await zoneFor(hostname);
-    if (!zone) return { hostname, status: 'nozone', detail: 'No zone in this Cloudflare account matches this hostname' };
+    if (!zone) return { hostname, status: 'nozone', detail: 'No zone matching this hostname is visible to the API token. Add the domain to Cloudflare or grant the token access to it.' };
+    // A CNAME to <id>.cfargotunnel.com only works inside the tunnel's own account (else error 1014).
+    if (zone.accountId && zone.accountId !== state.tunnel.accountTag) {
+      return { hostname, status: 'conflict', detail: `${zone.name} is in a different Cloudflare account than the tunnel, so a tunnel CNAME would fail with error 1014. Move the domain into the tunnel's account or use a tunnel from that account.` };
+    }
     const j = await cf('GET', `/zones/${zone.id}/dns_records?name=${encodeURIComponent(hostname)}`);
     const recs = j.result;
     if (recs.length === 0) {
@@ -353,6 +360,27 @@ async function dnsCheck(hostname, create) {
     return { hostname, status: 'conflict', detail: `Existing ${r.type} record → ${r.content} (not changed)` };
   } catch (e) {
     return { hostname, status: 'error', detail: e.message };
+  }
+}
+
+// Without an API token we can still tell whether a hostname resolves, via Cloudflare's public resolver.
+// (Proxied tunnel CNAMEs are flattened to Cloudflare IPs, so the target itself can't be verified this way.)
+const publicResolver = new Resolver({ timeout: 3000, tries: 2 });
+publicResolver.setServers(['1.1.1.1', '1.0.0.1']);
+async function dnsPublicCheck(hostname) {
+  if (hostname.startsWith('*.')) return { hostname, status: 'unknown', detail: 'Wildcard: add a Cloudflare API token to check it' };
+  const hint = ' (add a Cloudflare API token in Settings to verify it points to this tunnel)';
+  try {
+    const ips = await publicResolver.resolve4(hostname).catch(async (e) => {
+      if (e.code === 'ENODATA') return publicResolver.resolve6(hostname);
+      throw e;
+    });
+    return { hostname, status: 'resolves', detail: `Resolves to ${ips.slice(0, 2).join(', ')}${hint}` };
+  } catch (e) {
+    if (['ENOTFOUND', 'ENODATA'].includes(e.code)) {
+      return { hostname, status: 'missing', detail: 'No DNS record exists for this hostname. Create a CNAME to the tunnel, or add an API token and use Sync DNS' };
+    }
+    return { hostname, status: 'error', detail: `DNS lookup failed: ${e.code || e.message}` };
   }
 }
 
@@ -537,7 +565,11 @@ route('POST', '/api/cf/verify', async () => {
     try {
       const t = await cf('GET', `/accounts/${state.tunnel.accountTag}/cfd_tunnel/${state.tunnel.tunnelId}`);
       out.tunnel = { name: t.result.name, remoteConfig: t.result.remote_config, status: t.result.status };
-    } catch (e) { out.tunnelError = e.message; }
+    } catch (e) {
+      out.tunnelError = /not authorized|authentication|10000|1001\b/i.test(e.message)
+        ? `The token is missing the account-level permission "Cloudflare Tunnel" (Read or Edit) for account ${state.tunnel.accountTag}. Zone permissions don't cover tunnels; add an Account policy with Cloudflare Tunnel to the token.`
+        : e.message;
+    }
     try { out.zones = (await listZones()).map((z) => z.name); } catch (e) { out.zonesError = e.message; }
   }
   return out;
@@ -585,6 +617,21 @@ route('POST', '/api/apply', async () => apply());
 
 route('POST', '/api/restart', async () => { await restartContainer(); return { ok: true }; });
 
+// Tunnel name + connected Cloudflare data centers (needs an API token), cached briefly.
+let edgeCache = { at: 0, key: '', data: null };
+async function edgeInfo() {
+  if (!state.settings.cfApiToken || !state.tunnel) return null;
+  const key = state.tunnel.tunnelId;
+  if (edgeCache.key === key && Date.now() - edgeCache.at < 30000) return edgeCache.data;
+  const t = (await cf('GET', `/accounts/${state.tunnel.accountTag}/cfd_tunnel/${state.tunnel.tunnelId}`)).result;
+  const data = {
+    name: t.name, status: t.status, remoteConfig: t.remote_config,
+    colos: [...new Set((t.connections || []).map((c) => c.colo_name))],
+  };
+  edgeCache = { at: Date.now(), key, data };
+  return data;
+}
+
 route('GET', '/api/status', async () => {
   const out = { container: null, ready: null };
   await Promise.all([
@@ -600,8 +647,116 @@ route('GET', '/api/status', async () => {
     fetch(`${METRICS_URL}/ready`, { signal: AbortSignal.timeout(3000) })
       .then(async (r) => { out.ready = await r.json().catch(() => ({ status: r.status })); })
       .catch(() => { out.readyError = `Metrics endpoint ${METRICS_URL} not reachable`; }),
+    edgeInfo().then((e) => { out.edge = e; }).catch(() => {}),
   ]);
   return out;
+});
+
+// ------------------------------------------------------------- health ----
+
+const PROBE_TIMEOUT = 5000;
+const DEFAULT_PORTS = { 'http:': 80, 'https:': 443, 'ssh:': 22, 'rdp:': 3389, 'smb:': 445 };
+
+function probeHttp(urlStr, { insecure = false, hostHeader, servername } = {}) {
+  return new Promise((resolve) => {
+    const u = new URL(urlStr);
+    const mod = u.protocol === 'https:' ? https : http;
+    const t0 = performance.now();
+    const ms = () => Math.round(performance.now() - t0);
+    const headers = { 'User-Agent': 'cloudflared-ui-healthcheck', Accept: '*/*' };
+    if (hostHeader) headers.Host = hostHeader;
+    const req = mod.request(u, {
+      method: 'GET', timeout: PROBE_TIMEOUT, headers, rejectUnauthorized: !insecure,
+      ...(servername ? { servername } : {}),
+    }, (res) => {
+      resolve({ code: res.statusCode, ms: ms(), cfRay: res.headers['cf-ray'] || null });
+      res.destroy();
+    });
+    req.on('timeout', () => req.destroy(Object.assign(new Error('timeout'), { code: 'TIMEOUT' })));
+    req.on('error', (e) => resolve({ error: e.code || e.message, ms: ms() }));
+    req.end();
+  });
+}
+
+function probeTcp(host, port) {
+  return new Promise((resolve) => {
+    const t0 = performance.now();
+    const s = net.connect({ host, port, timeout: PROBE_TIMEOUT });
+    const done = (r) => { s.destroy(); resolve({ ...r, ms: Math.round(performance.now() - t0) }); };
+    s.on('connect', () => done({ open: true }));
+    s.on('timeout', () => done({ error: 'TIMEOUT' }));
+    s.on('error', (e) => done({ error: e.code || e.message }));
+  });
+}
+
+const ERR_TEXT = {
+  ECONNREFUSED: 'Connection refused', ENOTFOUND: 'Host not found', EAI_AGAIN: 'DNS lookup failed',
+  TIMEOUT: 'Timed out', EHOSTUNREACH: 'Host unreachable', ECONNRESET: 'Connection reset',
+  CERT_HAS_EXPIRED: 'Certificate expired', DEPTH_ZERO_SELF_SIGNED_CERT: 'Self-signed certificate',
+  ERR_TLS_CERT_ALTNAME_INVALID: 'Certificate name mismatch',
+};
+const errText = (e) => ERR_TEXT[e] || e;
+
+// Health of the origin, probed from this container (same Docker network as cloudflared in the default compose).
+async function checkOrigin(r) {
+  const svc = r.service;
+  if (/^(http_status:|hello_world|bastion|socks5)/.test(svc)) return { state: 'na', detail: 'Built-in service' };
+  if (/^unix/.test(svc)) return { state: 'na', detail: 'Unix sockets can only be checked from inside cloudflared' };
+  const u = new URL(svc);
+  const or = { ...state.settings.originRequest, ...r.originRequest };
+  const note = /^(localhost|127\.|\[?::1)/.test(u.hostname) ? ' (localhost is checked from the UI container, not cloudflared)' : '';
+  if (u.protocol === 'http:' || u.protocol === 'https:') {
+    const res = await probeHttp(svc, { insecure: true, hostHeader: or.httpHostHeader, servername: or.originServerName });
+    if (res.error) return { state: 'down', detail: errText(res.error) + note, ms: res.ms };
+    return { state: res.code >= 500 ? 'degraded' : 'up', code: res.code, ms: res.ms, detail: `HTTP ${res.code}${note}` };
+  }
+  const port = Number(u.port) || DEFAULT_PORTS[u.protocol];
+  if (!port) return { state: 'na', detail: 'No port to check' };
+  const res = await probeTcp(u.hostname.replace(/^\[|\]$/g, ''), port);
+  return res.open
+    ? { state: 'up', ms: res.ms, detail: `Port ${port} open${note}` }
+    : { state: 'down', ms: res.ms, detail: errText(res.error) + note };
+}
+
+// End-to-end: the public hostname through Cloudflare's edge and the tunnel.
+async function checkPublic(r) {
+  if (!r.hostname) return { state: 'na', detail: 'No hostname' };
+  if (r.hostname.startsWith('*.')) return { state: 'na', detail: 'Wildcard hostname' };
+  if (!/^(https?|unix)/.test(r.service)) return { state: 'na', detail: 'Non-HTTP service (needs cloudflared access on the client)' };
+  const p = r.path && /^\^?\/[\w./-]*$/.test(r.path) ? r.path.replace(/^\^/, '') : '/';
+  const res = await probeHttp(`https://${r.hostname}${p}`);
+  if (res.error) return { state: 'down', detail: errText(res.error), ms: res.ms };
+  const c = res.code;
+  // 502/503/504/530 from Cloudflare = tunnel or origin unreachable (error 1033 etc.)
+  let st = 'up', detail = `HTTP ${c}`;
+  if ([502, 503, 504, 530].includes(c) && res.cfRay) { st = 'down'; detail = `HTTP ${c}: Cloudflare can't reach the origin through the tunnel`; }
+  else if (c >= 500) st = 'degraded';
+  else if (c === 401 || c === 403 || (c >= 300 && c < 400)) detail += ' (redirect/auth, reachable)';
+  return { state: st, code: c, ms: res.ms, detail };
+}
+
+function overallState(o, p) {
+  const s = [o.state, p.state];
+  if (s.includes('down')) return 'down';
+  if (s.includes('degraded')) return 'degraded';
+  if (s.includes('up')) return 'up';
+  return 'na';
+}
+
+const healthCache = new Map(); // key -> { at, result }
+route('GET', '/api/health', async (req, res, { query }) => {
+  const force = query.get('force') === '1';
+  const rules = state.rules.filter((r) => r.enabled);
+  const results = await Promise.all(rules.map(async (r) => {
+    const key = `${r.id}|${r.hostname}|${r.path}|${r.service}|${JSON.stringify(r.originRequest)}`;
+    const c = healthCache.get(key);
+    if (!force && c && Date.now() - c.at < 20000) return c.result;
+    const [origin, pub] = await Promise.all([checkOrigin(r).catch((e) => ({ state: 'down', detail: e.message })), checkPublic(r)]);
+    const result = { id: r.id, origin, public: pub, state: overallState(origin, pub), checkedAt: new Date().toISOString() };
+    healthCache.set(key, { at: Date.now(), result });
+    return result;
+  }));
+  return { results };
 });
 
 route('GET', '/api/logs', async (req, res, { query }) => {
@@ -611,12 +766,15 @@ route('GET', '/api/logs', async (req, res, { query }) => {
 });
 
 route('GET', '/api/dns', async () => {
-  if (!state.settings.cfApiToken || !state.tunnel) return { available: false, records: [] };
-  return { available: true, records: await Promise.all(dnsHostnames().map((h) => dnsCheck(h, false))) };
+  if (!state.settings.cfApiToken || !state.tunnel) {
+    return { available: true, mode: 'public', records: await Promise.all(dnsHostnames().map(dnsPublicCheck)) };
+  }
+  return { available: true, mode: 'api', records: await Promise.all(dnsHostnames().map((h) => dnsCheck(h, false))) };
 });
 
 route('POST', '/api/dns/sync', async () => {
   if (!state.tunnel) throw Object.assign(new Error('No tunnel configured'), { status: 400 });
+  if (!state.settings.cfApiToken) throw Object.assign(new Error('Creating DNS records needs a Cloudflare API token. Add one in Settings → Cloudflare API.'), { status: 400 });
   const records = [];
   for (const h of dnsHostnames()) records.push(await dnsCheck(h, true));
   return { available: true, records };

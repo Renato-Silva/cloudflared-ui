@@ -48,17 +48,46 @@
 
       <!-- Overview -->
       <section id="view-overview" class="view">
-        <header class="view-head"><h1>Overview</h1>
-          <div class="actions"><button class="btn" id="restart-btn">Restart cloudflared</button></div>
-        </header>
-        <div class="cards">
-          <div class="card"><div class="card-label">Container</div><div id="ov-container" class="card-value">—</div><div id="ov-container-sub" class="card-sub"></div></div>
-          <div class="card"><div class="card-label">Edge connections</div><div id="ov-conn" class="card-value">—</div><div id="ov-conn-sub" class="card-sub"></div></div>
-          <div class="card"><div class="card-label">Tunnel</div><div id="ov-tunnel" class="card-value mono">—</div><div id="ov-tunnel-sub" class="card-sub"></div></div>
-          <div class="card"><div class="card-label">Services</div><div id="ov-rules" class="card-value">—</div><div id="ov-rules-sub" class="card-sub"></div></div>
+        <div id="ov-hero" class="hero state-na">
+          <div class="hero-icon"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M24 13a8 8 0 0 0-15.4-2.6A6 6 0 0 0 9 22h15a4.5 4.5 0 0 0 0-9z"/></svg></div>
+          <div class="hero-body">
+            <div class="hero-eyebrow">Tunnel status</div>
+            <div id="ov-hero-title" class="hero-title">Checking…</div>
+            <div id="ov-hero-sub" class="hero-sub"></div>
+          </div>
+          <div class="hero-actions">
+            <button class="btn" id="restart-btn">Restart cloudflared</button>
+          </div>
         </div>
-        <h2>Published services</h2>
-        <div id="ov-services" class="ov-services"></div>
+
+        <div class="stats">
+          <div class="stat">
+            <div class="stat-icon"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9h10M7 13h6"/></svg></div>
+            <div class="stat-body"><div class="stat-label">Container</div><div id="ov-container" class="stat-value">—</div><div id="ov-container-sub" class="stat-sub"></div></div>
+          </div>
+          <div class="stat">
+            <div class="stat-icon"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg></div>
+            <div class="stat-body"><div class="stat-label">Edge connections</div><div id="ov-conn" class="stat-value">—</div><div id="ov-conn-sub" class="stat-sub"></div></div>
+          </div>
+          <div class="stat">
+            <div class="stat-icon"><svg viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg></div>
+            <div class="stat-body"><div class="stat-label">Services healthy</div><div id="ov-health" class="stat-value">—</div><div id="ov-health-bar" class="health-bar"></div><div id="ov-health-sub" class="stat-sub"></div></div>
+          </div>
+          <div class="stat">
+            <div class="stat-icon"><svg viewBox="0 0 24 24"><path d="M12 7v5l3 2"/><circle cx="12" cy="12" r="9"/></svg></div>
+            <div class="stat-body"><div class="stat-label">Last applied</div><div id="ov-applied" class="stat-value">—</div><div id="ov-applied-sub" class="stat-sub"></div></div>
+          </div>
+        </div>
+
+        <div class="section-head">
+          <h2>Services</h2>
+          <div class="actions">
+            <span id="ov-checked" class="muted small"></span>
+            <button class="btn small" id="health-refresh">↻ Check now</button>
+            <a class="btn small" href="#services">Manage</a>
+          </div>
+        </div>
+        <div id="ov-services" class="svc-grid"></div>
       </section>
 
       <!-- Services -->
@@ -70,6 +99,10 @@
           </div>
         </header>
         <p class="hint">Rules are matched top to bottom; the first match wins. Put more specific rules (with paths) above general ones.</p>
+        <div id="dns-hint" class="info-box hidden">
+          DNS is checked with a public lookup only: it shows whether a record exists, not whether it points to this tunnel.
+          <a href="#settings">Add a Cloudflare API token</a> to verify records and create missing ones automatically.
+        </div>
         <div class="table-wrap">
           <table class="rules">
             <thead><tr><th class="col-order"></th><th class="col-on">On</th><th>Public hostname</th><th>Service</th><th>DNS</th><th class="col-act"></th></tr></thead>

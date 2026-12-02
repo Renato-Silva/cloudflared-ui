@@ -82,9 +82,9 @@ function render() {
 function dnsBadge(h) {
   if (!h) return '<span class="badge">—</span>';
   const d = dns[h];
-  if (!d) return S.settings.hasApiToken ? '<span class="badge">…</span>' : '<span class="badge" title="Add a Cloudflare API token in Settings to check DNS">n/a</span>';
-  const cls = { ok: 'ok', created: 'ok', missing: 'warn', conflict: 'err', nozone: 'err', error: 'err' }[d.status] || '';
-  const label = { ok: 'OK', created: 'Created', missing: 'Missing', conflict: 'Conflict', nozone: 'No zone', error: 'Error' }[d.status] || d.status;
+  if (!d) return '<span class="badge">…</span>';
+  const cls = { ok: 'ok', created: 'ok', resolves: 'ok', missing: 'warn', conflict: 'err', nozone: 'err', error: 'err' }[d.status] || '';
+  const label = { ok: 'OK', created: 'Created', resolves: 'Resolves', missing: 'Missing', conflict: 'Conflict', nozone: 'No zone', error: 'Error', unknown: '?' }[d.status] || d.status;
   return `<span class="badge ${cls}" title="${esc(d.detail)}">${label}</span>`;
 }
 
@@ -96,6 +96,7 @@ function hostLink(r) {
 
 function renderRules() {
   const tb = $('#rules-body');
+  $('#dns-hint').classList.toggle('hidden', !!S.settings.hasApiToken);
   if (!S.rules.length) {
     tb.innerHTML = `<tr><td colspan="6" class="empty">No services yet. Click <b>+ Add service</b> to publish one.</td></tr>`;
   } else {
@@ -121,50 +122,181 @@ function renderRules() {
       <td class="col-act"><a href="#settings" class="icon-btn" title="Change in Settings">✎</a></td></tr>`);
 }
 
+// ----------------------------------------------------------- overview ----
+
+let lastStatus = null;
+let health = {};          // rule id -> health result
+let healthAt = null;
+let healthLoading = false;
+let healthTimer = null;
+
+const ago = (iso) => {
+  if (!iso) return '';
+  const s = Math.max(0, (Date.now() - new Date(iso)) / 1000);
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  return `${Math.floor(s / 86400)} d ago`;
+};
+const uptime = (iso) => {
+  const s = (Date.now() - new Date(iso)) / 1000;
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+  return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`;
+};
+const STATE_LABEL = { up: 'Healthy', degraded: 'Degraded', down: 'Down', na: 'Not checked' };
+const DOT = { up: 'ok', degraded: 'warn', down: 'err', na: '' };
+
+function avatarColor(s) {
+  let h = 0;
+  for (const ch of s) h = (h * 31 + ch.charCodeAt(0)) % 360;
+  return `hsl(${h} 55% 48%)`;
+}
+
 function renderOverviewStatic() {
+  const a = S.lastApplied;
+  $('#ov-applied').textContent = a ? ago(a.at) : 'Never';
+  $('#ov-applied-sub').textContent = S.pending ? 'Unapplied changes pending' : a ? new Date(a.at).toLocaleString() : 'Nothing applied yet';
+  renderServiceCards();
+  renderHero();
+}
+
+function renderServiceCards() {
   const on = S.rules.filter((r) => r.enabled);
-  $('#ov-rules').textContent = on.length;
-  $('#ov-rules-sub').textContent = `${S.rules.length - on.length} disabled · mode: ${S.settings.mode}`;
-  $('#ov-tunnel').textContent = S.tunnel ? S.tunnel.tunnelId : 'Not configured';
-  $('#ov-tunnel-sub').innerHTML = S.tunnel
-    ? (S.lastApplied ? `Last applied ${new Date(S.lastApplied.at).toLocaleString()}` : 'Never applied')
-    : '<a href="#tunnel">Add your tunnel token →</a>';
-  $('#ov-services').innerHTML = on.length
-    ? on.map((r) => `<div class="ov-svc"><div class="host">${hostLink(r)}${r.path ? ` <span class="path">${esc(r.path)}</span>` : ''}</div><div class="svc">→ ${esc(r.service)}</div></div>`).join('')
-    : '<div class="hint">No enabled services.</div>';
+  const off = S.rules.length - on.length;
+  if (!on.length) {
+    $('#ov-services').innerHTML = `<div class="empty-card">No services published yet.<br><br><a class="btn primary" href="#services">+ Add a service</a></div>`;
+  } else {
+    $('#ov-services').innerHTML = on.map((r) => {
+      const h = health[r.id];
+      const st = h ? h.state : 'na';
+      const name = (r.hostname || r.path || '?').replace(/^\*\./, '');
+      const chk = (label, c) => {
+        if (!h) return `<div class="chk"><span class="chk-label"><span class="dot"></span>${label}</span><span class="chk-val muted">…</span></div>`;
+        const val = c.state === 'na' ? '—' : c.code ? c.code : STATE_LABEL[c.state];
+        return `<div class="chk" title="${esc(c.detail || '')}"><span class="chk-label"><span class="dot ${DOT[c.state]}"></span>${label}</span>
+          <span class="chk-val">${esc(val)}${c.ms != null && c.state !== 'na' ? `<span class="ms">${c.ms} ms</span>` : ''}</span></div>`;
+      };
+      const problem = h && [h.origin, h.public].find((c) => c.state === 'down' || c.state === 'degraded');
+      return `<div class="svc-card state-${st}">
+        <div class="svc-top">
+          <div class="avatar" style="background:${avatarColor(name)}">${esc(name[0])}</div>
+          <div class="svc-main">
+            <div class="host">${hostLink(r)}${r.path ? ` <span class="path">${esc(r.path)}</span>` : ''}</div>
+            <div class="svc">→ ${esc(r.service)}</div>
+          </div>
+          <span class="pill ${h ? '' : 'checking'}">${h ? STATE_LABEL[st] : 'Checking'}</span>
+        </div>
+        <div class="svc-checks">${chk('Origin', h?.origin)}${chk('Public', h?.public)}</div>
+        ${problem || r.note ? `<div class="svc-foot"><span class="note">${esc(problem ? problem.detail : r.note)}</span></div>` : ''}
+      </div>`;
+    }).join('');
+  }
+
+  // health summary card
+  const res = on.map((r) => health[r.id]).filter(Boolean);
+  const counted = res.filter((x) => x.state !== 'na');
+  const up = counted.filter((x) => x.state === 'up').length;
+  if (!on.length) {
+    $('#ov-health').textContent = '—';
+    $('#ov-health-bar').innerHTML = '';
+    $('#ov-health-sub').textContent = off ? `${off} disabled` : 'No services';
+  } else if (!res.length) {
+    $('#ov-health').textContent = '…';
+    $('#ov-health-bar').innerHTML = '';
+    $('#ov-health-sub').textContent = 'Checking services…';
+  } else {
+    const bad = counted.length - up;
+    $('#ov-health').innerHTML = `${up}<span class="muted" style="font-size:15px;font-weight:500">/ ${counted.length}</span>`;
+    $('#ov-health-bar').innerHTML = res.map((x) => `<span class="${x.state}" style="flex:1"></span>`).join('');
+    $('#ov-health-sub').textContent = [bad ? `${bad} with problems` : 'All checked services OK', off && `${off} disabled`].filter(Boolean).join(' · ');
+  }
+  $('#ov-checked').textContent = healthLoading ? 'Checking…' : healthAt ? `Checked ${ago(healthAt)}` : '';
+}
+
+function renderHero() {
+  const st = lastStatus;
+  const hero = $('#ov-hero');
+  let state = 'na', title = 'Checking…';
+  const sub = [];
+  if (!S.tunnel) {
+    state = 'na'; title = 'No tunnel configured';
+    sub.push('<span><a href="#tunnel">Add your tunnel token →</a></span>');
+  } else if (st) {
+    const c = st.container;
+    const n = st.ready?.readyConnections ?? 0;
+    const bad = Object.values(health).filter((h) => S.rules.some((r) => r.enabled && r.id === h.id) && h.state !== 'up' && h.state !== 'na').length;
+    if (!c?.running && !st.ready) { state = 'down'; title = c ? 'cloudflared is not running' : 'cloudflared container not found'; }
+    else if (st.ready && n === 0) { state = 'degraded'; title = 'Connecting to Cloudflare…'; }
+    else if (!st.ready) { state = 'degraded'; title = 'Running, but status unknown'; }
+    else if (bad) { state = 'degraded'; title = `Connected, ${bad} service${bad > 1 ? 's' : ''} with problems`; }
+    else { state = 'up'; title = 'Tunnel is healthy'; }
+    if (st.edge?.name) sub.push(`<span><b>${esc(st.edge.name)}</b></span>`);
+    sub.push(`<span><code>${esc(S.tunnel.tunnelId)}</code></span>`);
+    if (st.edge?.colos?.length) sub.push(`<span>Edge: ${st.edge.colos.map(esc).join(', ')}</span>`);
+    if (c?.running) sub.push(`<span>Up ${uptime(c.startedAt)}</span>`);
+  }
+  if (S.tunnel) {
+    sub.push(`<span title="${S.settings.mode === 'remote'
+      ? 'Ingress rules are pushed to Cloudflare via the API and apply live (Settings → mode)'
+      : 'Ingress rules are written to config.yml; cloudflared restarts on apply (Settings → mode)'}">Services from ${S.settings.mode === 'remote' ? 'Cloudflare API' : 'config.yml'}</span>`);
+  }
+  hero.className = `hero state-${state}`;
+  $('#ov-hero-title').textContent = title;
+  $('#ov-hero-sub').innerHTML = sub.join('');
 }
 
 async function refreshStatus() {
   try {
     const st = await api('GET', '/api/status');
+    lastStatus = st;
     const c = st.container;
     let dot = 'err', side = 'Unknown';
     if (c) {
-      $('#ov-container').innerHTML = `<span class="dot ${c.running ? 'ok' : 'err'}"></span> ${esc(c.status)}`;
+      $('#ov-container').innerHTML = `<span class="dot ${c.running ? 'ok' : 'err'}"></span> ${esc(c.status[0].toUpperCase() + c.status.slice(1))}`;
       $('#ov-container-sub').textContent = c.running
-        ? `Up since ${new Date(c.startedAt).toLocaleString()} · ${c.restartCount} restarts`
+        ? `Up ${uptime(c.startedAt)} · ${c.restartCount} restart${c.restartCount === 1 ? '' : 's'}`
         : `Exit code ${c.exitCode}${c.error ? ' · ' + c.error : ''}`;
     } else {
-      $('#ov-container').innerHTML = '<span class="dot err"></span> unavailable';
+      $('#ov-container').innerHTML = '<span class="dot err"></span> Unavailable';
       $('#ov-container-sub').textContent = st.containerError || '';
+      $('#ov-container-sub').title = st.containerError || '';
     }
     if (st.ready) {
       const n = st.ready.readyConnections ?? 0;
       $('#ov-conn').innerHTML = `<span class="dot ${n > 0 ? 'ok' : 'warn'}"></span> ${n}`;
-      $('#ov-conn-sub').textContent = n > 0 ? `Healthy · connector ${String(st.ready.connectorId || '').slice(0, 8)}` : 'No edge connections yet';
+      $('#ov-conn-sub').textContent = n > 0
+        ? (st.edge?.colos?.length ? `via ${st.edge.colos.join(', ')}` : `Connector ${String(st.ready.connectorId || '').slice(0, 8)}`)
+        : 'No edge connections yet';
       dot = n > 0 ? 'ok' : 'warn'; side = n > 0 ? `Connected (${n})` : 'Connecting…';
     } else {
       $('#ov-conn').innerHTML = '<span class="dot err"></span> —';
       $('#ov-conn-sub').textContent = st.readyError || '';
+      $('#ov-conn-sub').title = st.readyError || '';
       side = c?.running ? 'Running, no metrics' : 'Down';
       dot = c?.running ? 'warn' : 'err';
     }
     $('#side-status').innerHTML = `<span class="dot ${dot}"></span> ${esc(side)}`;
+    renderHero();
   } catch (e) { /* ignore transient */ }
 }
 
+async function refreshHealth(force = false) {
+  if (healthLoading || !S) return;
+  healthLoading = true;
+  renderServiceCards();
+  try {
+    const { results } = await api('GET', `/api/health${force ? '?force=1' : ''}`);
+    health = Object.fromEntries(results.map((r) => [r.id, r]));
+    healthAt = new Date().toISOString();
+  } catch (e) { /* ignore */ }
+  healthLoading = false;
+  renderServiceCards();
+  renderHero();
+}
+$('#health-refresh').onclick = () => refreshHealth(true);
+
 async function refreshDns() {
-  if (!S?.settings.hasApiToken || !S.tunnel) { dns = {}; return; }
+  if (!S) return;
   try {
     const d = await api('GET', '/api/dns');
     dns = Object.fromEntries(d.records.map((r) => [r.hostname, r]));
@@ -311,6 +443,7 @@ $('#rule-form').addEventListener('submit', async (e) => {
     else setState(await api('POST', '/api/rules', { ...body, index: insertIndex ?? undefined }));
     $('#rule-dialog').close();
     refreshDns();
+    refreshHealth(true);
   } catch (err) { $('#rule-error').textContent = err.message; }
 });
 
@@ -458,6 +591,8 @@ function route() {
   if (v === 'logs') { $('#logs').dataset.loaded = ''; loadLogs(); }
   if (v === 'config') loadConfig();
   if (v === 'services') refreshDns();
+  clearInterval(healthTimer);
+  if (v === 'overview') { refreshHealth(); healthTimer = setInterval(refreshHealth, 30000); }
   syncLogTimer();
 }
 window.addEventListener('hashchange', route);
@@ -472,7 +607,7 @@ async function start() {
   refreshStatus();
   refreshDns();
   clearInterval(statusTimer);
-  statusTimer = setInterval(refreshStatus, 10000);
+  statusTimer = setInterval(() => { refreshStatus(); if (currentView() === 'overview') renderServiceCards(); }, 10000);
 }
 
 (async () => {
