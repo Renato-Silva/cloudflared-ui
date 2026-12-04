@@ -1,9 +1,15 @@
+# Dependencies are pure JS, so install them once on the build host's native
+# platform (no QEMU emulation) and copy them into every target image.
+FROM --platform=$BUILDPLATFORM node:24-alpine AS deps
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --no-audit --no-fund
+
 FROM node:24-alpine
 WORKDIR /app
 ENV NODE_ENV=production
-COPY package.json package-lock.json ./
-RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
-COPY server.js ./
+COPY --from=deps /app/node_modules ./node_modules
+COPY package.json server.js ./
 COPY public ./public
 # Runs as root so it can chown the generated files to the (non-root) cloudflared
 # user. Docker access goes through the socket proxy in compose.yml. It never
