@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>cloudflared-ui</title>
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><path fill='%23f6821f' d='M24 13a8 8 0 0 0-15.4-2.6A6 6 0 0 0 9 22h15a4.5 4.5 0 0 0 0-9z'/></svg>">
+  <link rel="icon" id="favicon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><path fill='%23f6821f' d='M24 13a8 8 0 0 0-15.4-2.6A6 6 0 0 0 9 22h15a4.5 4.5 0 0 0 0-9z'/></svg>">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -41,6 +41,7 @@
         <div>
           <strong>Unapplied changes.</strong>
           <span id="pending-detail">Apply to write the config and restart cloudflared.</span>
+          <a href="#config" class="pending-link">Review the diff</a>
         </div>
         <button id="apply-btn" class="btn primary">Apply changes</button>
       </div>
@@ -53,6 +54,7 @@
           <div class="hero-body">
             <div class="hero-eyebrow">Tunnel status</div>
             <div id="ov-hero-title" class="hero-title">Checking…</div>
+            <div id="ov-hero-detail" class="hero-detail hidden"></div>
             <div id="ov-hero-sub" class="hero-sub"></div>
           </div>
           <div class="hero-actions">
@@ -178,7 +180,10 @@
             <label class="check"><input type="checkbox" name="or.noTLSVerify"> Skip TLS verification for HTTPS origins</label>
             <label class="check"><input type="checkbox" name="or.http2Origin"> Use HTTP/2 to origins</label>
           </div>
-          <div class="form-actions"><button class="btn primary" type="submit">Save settings</button></div>
+          <div class="form-actions">
+            <span id="settings-unsaved" class="unsaved hidden" role="status">Unsaved changes</span>
+            <button class="btn primary" type="submit">Save settings</button>
+          </div>
         </form>
       </section>
 
@@ -186,21 +191,32 @@
       <section id="view-logs" class="view">
         <header class="view-head"><h1>Logs</h1>
           <div class="actions">
-            <input id="log-filter" placeholder="Filter…" class="small-input">
-            <select id="log-tail"><option>200</option><option selected>500</option><option>2000</option></select>
+            <div id="log-level" class="seg" role="group" aria-label="Minimum log level">
+              <button type="button" data-level="0" aria-pressed="true">All</button><button type="button" data-level="2" aria-pressed="false">Warnings+</button><button type="button" data-level="3" aria-pressed="false">Errors</button>
+            </div>
+            <input id="log-filter" type="search" placeholder="Filter…" class="small-input" aria-label="Filter log lines">
+            <select id="log-tail" aria-label="Number of log lines">
+              <option value="200">Last 200 lines</option><option value="500" selected>Last 500 lines</option><option value="2000">Last 2000 lines</option>
+            </select>
             <label class="check inline"><input type="checkbox" id="log-follow" checked> Follow</label>
             <button class="btn" id="log-refresh">Refresh</button>
           </div>
         </header>
-        <pre id="logs" class="logs"></pre>
+        <div class="logs-wrap">
+          <pre id="logs" class="logs" tabindex="0" aria-label="cloudflared log"></pre>
+          <button type="button" id="log-jump" class="btn small log-jump hidden">↓ Jump to latest</button>
+        </div>
       </section>
 
       <!-- Config -->
       <section id="view-config" class="view">
         <header class="view-head"><h1>Generated config</h1>
           <div class="actions"><button class="btn" id="copy-config">Copy</button></div></header>
+        <div id="config-diff"></div>
+        <h2>config.yml</h2>
         <p class="hint">What will be written to <code>config.yml</code> on apply. The credentials file is written next to it.</p>
         <pre id="config-yml" class="code"></pre>
+        <div id="remote-diff"></div>
         <div id="remote-wrap" class="hidden">
           <h2>Remote configuration (pushed to Cloudflare)</h2>
           <pre id="config-remote" class="code"></pre>
@@ -246,7 +262,7 @@
 
       <div id="rule-error" class="error-text"></div>
       <div class="form-actions">
-        <button class="btn ghost" value="cancel" formnovalidate>Cancel</button>
+        <button class="btn ghost" type="button" id="rule-cancel">Cancel</button>
         <button class="btn primary" id="rule-save" value="save">Save</button>
       </div>
     </form>
@@ -269,7 +285,8 @@
     <option value="hello_world"></option>
   </datalist>
 
-  <div id="toasts" class="toasts"></div>
+  <div id="detail-pop" class="detail-pop" popover="manual" role="status"></div>
+  <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
   <script src="app.js"></script>
 </body>
 </html>

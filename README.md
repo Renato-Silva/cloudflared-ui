@@ -11,6 +11,14 @@ A small web UI that sits next to your `cloudflared` container and manages it:
 
 ## Run
 
+The UI restarts cloudflared and reads its logs through the Docker API. It never gets the Docker socket itself:
+`compose.yml` puts a [socket proxy](https://github.com/wollomatic/socket-proxy) in front of it that only allows
+reading the `cloudflared` container's state and logs and restarting it. The proxy needs your host's `docker` group id:
+
+```sh
+echo "DOCKER_GID=$(getent group docker | cut -d: -f3)" > .env
+```
+
 ### Option A: build locally
 
 ```sh
@@ -20,53 +28,38 @@ docker compose up -d --build
 ### Option B: use the prebuilt image from GitHub Container Registry
 
 
-**docker compose**: replace `build: .` in `compose.yml` with the image:
-
-```yaml
-services:
-  cloudflared:
-    container_name: cloudflared
-    image: dhi.io/cloudflared:2026
-    restart: unless-stopped
-    command: tunnel --no-autoupdate --config /etc/cloudflared/config.yml run
-    volumes:
-      - /opt/cloudflared:/etc/cloudflared:ro
-
-  cloudflared-ui:
-    container_name: cloudflared-ui
-    image: ghcr.io/renato-silva/cloudflared-ui:latest
-    restart: unless-stopped
-    depends_on: [cloudflared]
-    ports:
-      - "8080:8080"
-    environment:
-      UI_PASSWORD: change-me
-    volumes:
-      - /opt/cloudflared:/etc/cloudflared
-      - ./data:/data
-      - /var/run/docker.sock:/var/run/docker.sock
-```
+**docker compose**: use `compose.yml` as is, minus the `build: .` line, so it always pulls the published image.
 
 ```sh
 docker compose pull && docker compose up -d
 ```
 
-**plain docker run**: both containers must share a network so the UI can reach `cloudflared:2000`:
+**plain docker run**: the UI and cloudflared share a network (for `cloudflared:2000`); the UI and the socket
+proxy share an internal one that cloudflared isn't on:
 
 ```sh
 docker network create cloudflared
+docker network create --internal cloudflared-docker
 
 docker run -d --name cloudflared --network cloudflared --restart unless-stopped \
   -v /opt/cloudflared:/etc/cloudflared:ro \
   dhi.io/cloudflared:2026 tunnel --no-autoupdate --config /etc/cloudflared/config.yml run
 
+docker run -d --name cloudflared-docker-proxy --network cloudflared-docker --restart unless-stopped \
+  --user "65534:$(getent group docker | cut -d: -f3)" --read-only --cap-drop ALL --security-opt no-new-privileges \
+  -v /var/run/docker.sock:/var/run/docker.sock:ro \
+  wollomatic/socket-proxy:1.14.0 \
+  -listenip=0.0.0.0 -allowfrom=cloudflared-ui \
+  '-allowGET=/containers/cloudflared/(json|logs)' '-allowPOST=/containers/cloudflared/restart'
+
 docker run -d --name cloudflared-ui --network cloudflared --restart unless-stopped \
   -p 8080:8080 \
   -e UI_PASSWORD=change-me \
+  -e DOCKER_HOST=tcp://cloudflared-docker-proxy:2375 \
   -v /opt/cloudflared:/etc/cloudflared \
   -v cloudflared-ui-data:/data \
-  -v /var/run/docker.sock:/var/run/docker.sock \
   ghcr.io/renato-silva/cloudflared-ui:latest
+docker network connect cloudflared-docker cloudflared-ui
 ```
 
 Open `http://<host>:8080` and log in with `UI_PASSWORD`. On first start, any existing
@@ -133,14 +126,22 @@ API token permissions: `Account · Cloudflare Tunnel · Edit`, `Zone · DNS · E
 | Variable | Default | |
 |---|---|---|
 | `UI_PASSWORD` | *(empty = no login)* | Set this. The UI holds your tunnel secret |
+| `UI_ALLOWED_HOSTS` | *(empty)* | Host names the UI is reached under, e.g. `nas.lan,ui.example.com,*.home.arpa` (`*` = any). Blocks DNS rebinding. Enforced when set, and always when `UI_PASSWORD` is empty (then only IPs and `localhost` work by default) |
 | `CLOUDFLARED_CONTAINER` | `cloudflared` | Container to restart / read logs from |
 | `METRICS_URL` | `http://cloudflared:2000` | cloudflared metrics (`metrics: 0.0.0.0:2000` is written into config.yml) |
-| `DOCKER_HOST` | `unix:///var/run/docker.sock` | Also accepts `tcp://socket-proxy:2375` |
+| `DOCKER_HOST` | `unix:///var/run/docker.sock` | `compose.yml` sets `tcp://docker-proxy:2375` (the socket proxy) |
+| `DOCKER_TLS_VERIFY` / `DOCKER_TLS` / `DOCKER_CERT_PATH` | *(unset)* / *(unset)* / `~/.docker` | For a remote daemon over TLS (`tcp://host:2376`), same meaning as for the docker CLI: `DOCKER_TLS_VERIFY=1` verifies the daemon against `ca.pem` and sends `cert.pem`/`key.pem`; `DOCKER_TLS=1` skips verification |
 | `CLOUDFLARED_UID` / `GID` | `65532` | Owner of generated files (non-root user of the hardened image) |
 | `PORT` | `8080` | |
 
 ## Security notes
 
-- Mounting the Docker socket gives this container root-equivalent access to the host. To narrow that, put a
-  socket proxy (e.g. `tecnativa/docker-socket-proxy` with `CONTAINERS=1 POST=1`) in front of it and set `DOCKER_HOST`.
+- Access to the Docker socket is root-equivalent on the host, so the UI only talks to Docker through the socket
+  proxy, which allows three calls for one container. If you rename the cloudflared container, update both
+  `CLOUDFLARED_CONTAINER` and the proxy's `-allowGET`/`-allowPOST` regexes.
+- Avoid `tecnativa/docker-socket-proxy` for this: restarting needs `POST=1`, and its `CONTAINERS=1` then also allows
+  `POST /containers/create`, so a compromised UI could still start a privileged container.
+- Mounting `/var/run/docker.sock` straight into the UI (`DOCKER_HOST` unset) still works, but gives it root on the host.
+- Without `UI_PASSWORD`, the UI only answers requests addressed to an IP or `localhost` (plus `UI_ALLOWED_HOSTS`), so a
+  malicious website can't use DNS rebinding to drive it from your browser.
 - Don't expose the UI publicly without a password. Better: publish it only through the tunnel itself, behind Cloudflare Access.

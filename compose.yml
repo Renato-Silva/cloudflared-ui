@@ -7,6 +7,33 @@ services:
     volumes:
       - /opt/cloudflared:/etc/cloudflared:ro
 
+  # The UI never gets the Docker socket (that would be root on the host). This proxy holds it and
+  # allows exactly the three calls the UI makes, for the container named "cloudflared":
+  # read its state, read its logs, restart it. Everything else gets 403/405.
+  docker-proxy:
+    container_name: cloudflared-docker-proxy
+    image: wollomatic/socket-proxy:1.14.0
+    restart: unless-stopped
+    # nobody + the host's docker group, so it can open the socket. Find the id with:
+    #   getent group docker | cut -d: -f3      (put DOCKER_GID=<id> in a .env file next to this one)
+    user: "65534:${DOCKER_GID:?Set DOCKER_GID to the host's docker group id - see compose.yml}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges]
+    mem_limit: 64M
+    command:
+      - '-listenip=0.0.0.0'
+      - '-allowfrom=cloudflared-ui'
+      # Regexes are matched against the path only (no query string) and anchored automatically.
+      # If you rename the cloudflared container, change it here and in CLOUDFLARED_CONTAINER.
+      - '-allowGET=/containers/cloudflared/(json|logs)'
+      - '-allowPOST=/containers/cloudflared/restart'
+      - '-watchdoginterval=3600'
+      - '-stoponwatchdog'
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks: [docker-proxy]
+
   cloudflared-ui:
     container_name: cloudflared-ui
     image: ghcr.io/renato-silva/cloudflared-ui:latest
@@ -14,15 +41,22 @@ services:
     restart: unless-stopped
     depends_on:
       - cloudflared
+      - docker-proxy
     ports:
       - "8080:8080"            # use "127.0.0.1:8080:8080" to keep it local-only
     environment:
       UI_PASSWORD: change-me   # required in practice: the UI holds your tunnel secret
+      # UI_ALLOWED_HOSTS: nas.lan,ui.example.com   # names you open the UI by; blocks DNS rebinding
       CLOUDFLARED_CONTAINER: cloudflared
       METRICS_URL: http://cloudflared:2000
+      DOCKER_HOST: tcp://docker-proxy:2375
       # CLOUDFLARED_UID: 65532 # owner for generated files (the hardened image's non-root user)
       # CLOUDFLARED_GID: 65532
     volumes:
       - /opt/cloudflared:/etc/cloudflared        # same dir as cloudflared, but read-write
       - ./data:/data                             # UI state (rules, token, API token)
-      - /var/run/docker.sock:/var/run/docker.sock  # to restart cloudflared and read its logs
+    networks: [default, docker-proxy]            # default: cloudflared metrics + internet; docker-proxy: restarts/logs
+
+networks:
+  docker-proxy:
+    internal: true           # no internet, and cloudflared (internet-facing) isn't on it

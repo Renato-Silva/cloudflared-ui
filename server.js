@@ -7,7 +7,8 @@ import https from 'node:https';
 import net from 'node:net';
 import { Resolver } from 'node:dns/promises';
 import fs from 'node:fs/promises';
-import { existsSync, createReadStream } from 'node:fs';
+import { existsSync, createReadStream, readFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -21,9 +22,16 @@ const CF_DIR = env.CLOUDFLARED_DIR || '/etc/cloudflared';
 const CF_DIR_REMOTE = env.CLOUDFLARED_CONTAINER_DIR || '/etc/cloudflared';
 const CONTAINER = env.CLOUDFLARED_CONTAINER || 'cloudflared';
 const DOCKER_HOST = env.DOCKER_HOST || 'unix:///var/run/docker.sock';
+// Same TLS settings as the docker CLI: DOCKER_TLS_VERIFY (any non-empty value) = TLS + verify the
+// daemon's certificate against ca.pem; DOCKER_TLS = TLS without verification; certs in DOCKER_CERT_PATH.
+const DOCKER_TLS_VERIFY = !!env.DOCKER_TLS_VERIFY;
+const DOCKER_TLS = DOCKER_TLS_VERIFY || !!env.DOCKER_TLS;
+const DOCKER_CERT_PATH = env.DOCKER_CERT_PATH || path.join(os.homedir(), '.docker');
 const METRICS_URL = (env.METRICS_URL || 'http://cloudflared:2000').replace(/\/$/, '');
 const METRICS_LISTEN = env.METRICS_LISTEN || '0.0.0.0:2000';
 const UI_PASSWORD = env.UI_PASSWORD || '';
+// Host names the UI may be reached under (comma-separated; "*.example.com" wildcards; "*" = any).
+const UI_ALLOWED_HOSTS = (env.UI_ALLOWED_HOSTS || '').split(',').map((h) => h.trim().toLowerCase()).filter(Boolean);
 const CF_UID = Number(env.CLOUDFLARED_UID ?? 65532);
 const CF_GID = Number(env.CLOUDFLARED_GID ?? 65532);
 const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'public');
@@ -43,7 +51,9 @@ const DEFAULT_SETTINGS = {
   originRequest: {},        // global defaults
 };
 
-let state = { tunnel: null, settings: { ...DEFAULT_SETTINGS }, rules: [], lastApplied: null };
+// restartPending: config files were written but cloudflared hasn't been restarted with them yet.
+// Persisted so a failed/interrupted apply retries the restart even though the files no longer change.
+let state = { tunnel: null, settings: { ...DEFAULT_SETTINGS }, rules: [], lastApplied: null, restartPending: false };
 
 async function loadState() {
   await fs.mkdir(DATA_DIR, { recursive: true });
@@ -56,10 +66,18 @@ async function loadState() {
   await saveState();
 }
 
-async function saveState() {
-  const tmp = STATE_FILE + '.tmp';
-  await fs.writeFile(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
-  await fs.rename(tmp, STATE_FILE);
+// Saves are queued so two requests never write/rename the same temp file at once (which made
+// the second rename fail with ENOENT) and an older snapshot can never land after a newer one.
+// Each save serializes the state when its turn comes, so it always writes the latest version.
+let saveQueue = Promise.resolve();
+function saveState() {
+  const run = saveQueue.then(async () => {
+    const tmp = STATE_FILE + '.tmp';
+    await fs.writeFile(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
+    await fs.rename(tmp, STATE_FILE);
+  });
+  saveQueue = run.catch(() => {}); // one failed save must not block later ones
+  return run;
 }
 
 // First run: adopt an existing hand-written config.yml + credentials file.
@@ -150,20 +168,34 @@ function cleanOrigin(o) {
     else if (t === 'str') out[k] = String(v).trim();
     else { const n = parseInt(v, 10); if (Number.isFinite(n) && n > 0) out[k] = n; }
   }
-  if (o?.access?.teamName && o?.access?.audTag) {
+  // required: false means "don't enforce" in cloudflared, so it must not become an enforced block.
+  if (o?.access?.teamName && o?.access?.audTag && o.access.required !== false) {
     out.access = { required: true, teamName: String(o.access.teamName).trim(), audTag: [].concat(o.access.audTag).map(String).filter(Boolean) };
   }
   return out;
 }
 
-// Parse durations like "30s"/"1m30s" coming from an imported config.yml.
+// Go duration string (time.ParseDuration syntax: "30s", "1m30s", "1.5s", "500ms") → seconds, or null if invalid.
+const DURATION_UNITS = { ns: 1e-9, us: 1e-6, 'µs': 1e-6, 'μs': 1e-6, ms: 1e-3, s: 1, m: 60, h: 3600 };
+function parseDuration(str) {
+  const s = str.trim();
+  if (s === '0') return 0;
+  if (!/^((\d+\.?\d*|\.\d+)(ns|us|µs|μs|ms|s|m|h))+$/.test(s)) return null;
+  let secs = 0;
+  for (const [, n, u] of s.matchAll(/(\d+\.?\d*|\.\d+)(ns|us|µs|μs|ms|s|m|h)/g)) secs += parseFloat(n) * DURATION_UNITS[u];
+  return secs;
+}
+
+// Convert durations coming from an imported config.yml. The UI stores whole seconds, so
+// sub-second values are rounded up (dropping them would fall back to cloudflared's default).
 function fromCfOrigin(o) {
   const out = { ...o };
   for (const [k, t] of Object.entries(ORIGIN_FIELDS)) {
     if (t === 'sec' && typeof o[k] === 'string') {
-      let secs = 0;
-      for (const [, n, u] of o[k].matchAll(/(\d+)(h|m|s)/g)) secs += n * ({ h: 3600, m: 60, s: 1 })[u];
-      out[k] = secs || undefined;
+      const secs = parseDuration(o[k]);
+      if (secs === null) console.warn(`Ignoring originRequest.${k}: "${o[k]}" is not a valid duration`);
+      else if (secs > 0 && !Number.isInteger(secs)) console.warn(`originRequest.${k}: "${o[k]}" rounded up to ${Math.ceil(secs)}s`);
+      out[k] = secs ? Math.ceil(secs) : undefined;
     }
   }
   if (o.access?.audTag && !Array.isArray(o.access.audTag)) out.access = { ...o.access, audTag: [o.access.audTag] };
@@ -225,22 +257,118 @@ function buildCredentials() {
   return JSON.stringify({ AccountTag: t.accountTag, TunnelSecret: t.secret, TunnelID: t.tunnelId, Endpoint: t.endpoint || '' }, null, 2) + '\n';
 }
 
-function desiredHash() {
-  const parts = [buildConfigYml(), buildCredentials() || ''];
-  if (state.settings.mode === 'remote') parts.push(JSON.stringify(buildRemoteConfig()));
-  return crypto.createHash('sha256').update(parts.join('\0')).digest('hex');
+// Everything an apply writes/pushes, built synchronously from the current state.
+function buildDesired() {
+  const configYml = buildConfigYml();
+  const credentials = buildCredentials();
+  const remote = state.settings.mode === 'remote' ? buildRemoteConfig() : null;
+  const parts = [configYml, credentials || ''];
+  if (remote) parts.push(JSON.stringify(remote));
+  const hash = crypto.createHash('sha256').update(parts.join('\0')).digest('hex');
+  return { configYml, credentials, remote, hash };
 }
+
+const desiredHash = () => buildDesired().hash;
 
 // --------------------------------------------------------- validation ----
 
 const HOST_RE = /^(\*\.)?([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]{2,}$/;
 const SERVICE_RE = /^((https?|tcp|ssh|rdp|smb):\/\/[^\s/]+\/?|unix(\+tls)?:\/\S+|http_status:[1-5]\d\d|hello_world|bastion|socks5)$/;
 
+// cloudflared compiles `path` with Go's regexp package (RE2 syntax), which differs from JS RegExp
+// both ways: JS accepts lookarounds/backreferences that make cloudflared fail to start, and rejects
+// Go-only syntax like (?i). So: reject what Go refuses, translate Go-only syntax to a JS equivalent,
+// then let JS RegExp check the overall structure (groups, quantifiers, classes).
+// Returns an error message, or null if the pattern is valid.
+function goRegexError(p) {
+  const HEX = /^[0-9a-fA-F]+$/;
+  let js = '', inClass = false;
+  for (let i = 0; i < p.length; i++) {
+    const c = p[i];
+    if (c === '\\') {
+      const n = p[i + 1];
+      if (n === undefined) return 'trailing backslash';
+      if (n === 'Q' && !inClass) {                                  // \Q...\E literal text
+        const end = p.indexOf('\\E', i + 2);
+        js += p.slice(i + 2, end < 0 ? p.length : end).replace(/[\\^$.*+?()[\]{}|/-]/g, '\\$&');
+        i = end < 0 ? p.length : end + 1;
+        continue;
+      }
+      if (n === 'x') {                                             // \xHH or \x{HHHH}
+        if (p[i + 2] === '{') {
+          const end = p.indexOf('}', i + 3);
+          if (end < 0 || !HEX.test(p.slice(i + 3, end))) return `invalid escape \\x{…}`;
+          i = end;
+        } else {
+          if (!HEX.test(p.slice(i + 2, i + 4)) || p.slice(i + 2, i + 4).length < 2) return 'invalid escape \\x (needs two hex digits)';
+          i += 3;
+        }
+        js += 'x';
+        continue;
+      }
+      if (/[1-7]/.test(n) && !/[0-7]/.test(p[i + 2] || '')) return `backreference \\${n} is not supported by cloudflared`;
+      if (/[89]/.test(n)) return `backreference \\${n} is not supported by cloudflared`;
+      if (n === 'k') return 'named backreferences (\\k) are not supported by cloudflared';
+      if ('AzbB'.includes(n)) {
+        if (inClass) return `\\${n} is not allowed inside [ ]`;
+        js += n === 'A' ? '^' : n === 'z' ? '$' : '\\' + n;
+        i++;
+        continue;
+      }
+      if (/[a-zA-Z]/.test(n) && !'afnrtvpPdDsSwW'.includes(n)) return `\\${n} is not supported by cloudflared (Go regexp)`;
+      if (n.charCodeAt(0) > 127) return `invalid escape \\${n}`;
+      js += c + n;
+      i++;
+      continue;
+    }
+    if (inClass) {
+      if (p.startsWith('[:', i)) {                                 // POSIX class like [[:alpha:]]
+        const end = p.indexOf(':]', i + 2);
+        if (end < 0) return 'unterminated [: :] class';
+        js += 'a';
+        i = end + 1;
+        continue;
+      }
+      if (c === ']') inClass = false;
+      js += c;
+      continue;
+    }
+    if (c === '[') {
+      inClass = true;
+      js += c;
+      if (p[i + 1] === '^') { js += '^'; i++; }
+      if (p[i + 1] === ']') { js += '\\]'; i++; }                   // leading ] is a literal in Go
+      continue;
+    }
+    if (c === '(' && p[i + 1] === '?') {
+      const rest = p.slice(i + 2);
+      if (/^(=|!|<=|<!)/.test(rest)) return 'lookahead/lookbehind ((?=, (?!, (?<=, (?<!) is not supported by cloudflared';
+      if (rest.startsWith('P=') || rest.startsWith('P>')) return 'named backreferences are not supported by cloudflared';
+      const pn = rest.match(/^P<(\w+)>/);
+      if (pn) { js += `(?<${pn[1]}>`; i += 1 + pn[0].length; continue; }
+      const fl = rest.match(/^([a-zA-Z]*)(?:-([a-zA-Z]*))?([):])/);
+      if (fl && (fl[1] || fl[2] !== undefined)) {                  // inline flags (?i) / (?i:…) / (?-s)
+        if (!/^[imsU]*$/.test(fl[1] + (fl[2] || ''))) return `unsupported flag in (?${fl[0]}`;
+        js += fl[3] === ':' ? '(?:' : '';
+        i += 1 + fl[0].length;
+        continue;
+      }
+    }
+    if (c === '{') {
+      const m = p.slice(i).match(/^\{(\d+)(?:,(\d*))?\}/);
+      if (m && (Number(m[1]) > 1000 || Number(m[2] || 0) > 1000)) return 'repeat count above 1000';
+    }
+    js += c;
+  }
+  try { new RegExp(js); } catch (e) { return e.message.replace(/^Invalid regular expression: \/.*\/[a-z]*: /, ''); }
+  return null;
+}
+
 function validateRule(r) {
   const errs = [];
   if (r.hostname && !HOST_RE.test(r.hostname)) errs.push(`Invalid hostname "${r.hostname}" (a wildcard is only allowed as the first label, e.g. *.example.com)`);
   if (!r.hostname && !r.path) errs.push('A rule needs a hostname or a path (the catch-all is configured in Settings)');
-  if (r.path) { try { new RegExp(r.path); } catch { errs.push(`Path "${r.path}" is not a valid regular expression`); } }
+  if (r.path) { const e = goRegexError(r.path); if (e) errs.push(`Path "${r.path}" is not a valid regular expression: ${e}`); }
   if (!r.service) errs.push('Service is required');
   else if (!SERVICE_RE.test(r.service)) errs.push(`Invalid service "${r.service}" — use e.g. http://app:8080, https://10.0.0.5, tcp://db:5432, ssh://host:22, unix:/path.sock, http_status:404, hello_world`);
   return errs;
@@ -263,19 +391,49 @@ function validateAll() {
 
 // ------------------------------------------------------------- docker ----
 
+// Client certificate + CA for a TLS DOCKER_HOST, read once. ca.pem is required when verifying;
+// cert.pem/key.pem are needed when the daemon requires client certificates (the usual --tlsverify setup).
+let dockerTlsOpts = null;
+function dockerTlsOptions() {
+  if (dockerTlsOpts) return dockerTlsOpts;
+  const read = (f) => { try { return readFileSync(path.join(DOCKER_CERT_PATH, f)); } catch { return undefined; } };
+  const o = { ca: read('ca.pem'), cert: read('cert.pem'), key: read('key.pem'), rejectUnauthorized: DOCKER_TLS_VERIFY };
+  if (DOCKER_TLS_VERIFY && !o.ca) throw new Error(`DOCKER_TLS_VERIFY is set but ${DOCKER_CERT_PATH}/ca.pem is missing (set DOCKER_CERT_PATH)`);
+  if (!o.cert !== !o.key) throw new Error(`${DOCKER_CERT_PATH} has only one of cert.pem / key.pem; both are needed for a client certificate`);
+  return (dockerTlsOpts = o);
+}
+
 function dockerRequest(method, p, { raw = false, timeout = 30000 } = {}) {
   return new Promise((resolve, reject) => {
-    const opts = { method, path: p, timeout, headers: { Host: 'docker' } };
-    if (DOCKER_HOST.startsWith('unix://')) opts.socketPath = DOCKER_HOST.slice(7);
-    else { const u = new URL(DOCKER_HOST.replace(/^tcp:/, 'http:')); opts.hostname = u.hostname; opts.port = u.port || 2375; }
-    const req = http.request(opts, (res) => {
+    const opts = { method, path: p, timeout };
+    let mod = http;
+    if (DOCKER_HOST.startsWith('unix://')) {
+      opts.socketPath = DOCKER_HOST.slice(7);
+      opts.headers = { Host: 'docker' };
+    } else {
+      // No custom Host header here: Node derives the TLS server name from it, and the daemon's
+      // certificate must be checked against the real host name.
+      const u = new URL(DOCKER_HOST.replace(/^tcp:/, 'http:'));
+      opts.hostname = u.hostname.replace(/^\[|\]$/g, '');
+      opts.port = u.port || (DOCKER_TLS ? 2376 : 2375);
+      if (DOCKER_TLS) {
+        try { Object.assign(opts, dockerTlsOptions()); } catch (e) { return reject(e); }
+        mod = https;
+      }
+    }
+    const req = mod.request(opts, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => {
         const buf = Buffer.concat(chunks);
         if (res.statusCode >= 400) {
-          let msg = buf.toString();
-          try { msg = JSON.parse(msg).message; } catch {}
+          let msg = buf.toString(), fromDocker = false;
+          try { msg = JSON.parse(msg).message; fromDocker = true; } catch {}
+          // A socket proxy answers 403/405 in plain text for calls outside its allowlist.
+          if (!DOCKER_HOST.startsWith('unix://') && [403, 405].includes(res.statusCode) && !fromDocker) {
+            msg = `the socket proxy at ${DOCKER_HOST} refused ${method} ${p.split('?')[0]} (${msg.trim()}). ` +
+              `Check its allowlist matches container "${CONTAINER}" and that it allows connections from this container`;
+          }
           return reject(Object.assign(new Error(`Docker: ${msg}`), { status: res.statusCode }));
         }
         if (raw) return resolve(buf);
@@ -283,7 +441,15 @@ function dockerRequest(method, p, { raw = false, timeout = 30000 } = {}) {
       });
     });
     req.on('timeout', () => req.destroy(new Error('Docker API timed out')));
-    req.on('error', (e) => reject(new Error(`Docker API unreachable (${e.code || e.message}) — is the socket mounted?`)));
+    req.on('error', (e) => {
+      const code = e.code || e.message;
+      const tlsError = /CERT|TLS|SSL/.test(code);
+      const hint = DOCKER_HOST.startsWith('unix://') ? 'is the socket mounted?'
+        : tlsError ? `TLS handshake failed: check the certificates in ${DOCKER_CERT_PATH} and that the host in DOCKER_HOST matches the daemon's certificate`
+        : code === 'ECONNRESET' && !DOCKER_TLS ? 'if the daemon uses TLS (usually port 2376), set DOCKER_TLS_VERIFY=1 and DOCKER_CERT_PATH'
+        : 'is the Docker daemon / socket proxy running and reachable from this container?';
+      reject(new Error(`Docker API unreachable at ${DOCKER_HOST} (${code}) — ${hint}`));
+    });
     req.end();
   });
 }
@@ -318,16 +484,28 @@ async function cf(method, p, body) {
   return j;
 }
 
+// Cloudflare API caches. resetCfCaches() runs whenever the API token or the tunnel changes; the
+// generation counter keeps a request that was already in flight with the old token/tunnel from
+// writing its (now stale) result back into the cache after the reset.
+let cfGen = 0;
 let zoneCache = { at: 0, zones: [] };
+let edgeCache = { at: 0, key: '', data: null };
+function resetCfCaches() {
+  cfGen++;
+  zoneCache = { at: 0, zones: [] };
+  edgeCache = { at: 0, key: '', data: null };
+}
+
 async function listZones() {
   if (Date.now() - zoneCache.at < 5 * 60e3) return zoneCache.zones;
+  const gen = cfGen;
   const zones = [];
   for (let page = 1; page < 50; page++) {
     const j = await cf('GET', `/zones?per_page=50&page=${page}`);
     zones.push(...j.result.map((z) => ({ id: z.id, name: z.name, accountId: z.account?.id })));
     if (page >= (j.result_info?.total_pages || 1)) break;
   }
-  zoneCache = { at: Date.now(), zones };
+  if (gen === cfGen) zoneCache = { at: Date.now(), zones };
   return zones;
 }
 
@@ -338,13 +516,13 @@ async function zoneFor(hostname) {
     .sort((a, b) => b.name.length - a.name.length)[0];
 }
 
-async function dnsCheck(hostname, create) {
-  const target = `${state.tunnel.tunnelId}.cfargotunnel.com`;
+async function dnsCheck(hostname, create, tunnel = state.tunnel) {
+  const target = `${tunnel.tunnelId}.cfargotunnel.com`;
   try {
     const zone = await zoneFor(hostname);
     if (!zone) return { hostname, status: 'nozone', detail: 'No zone matching this hostname is visible to the API token. Add the domain to Cloudflare or grant the token access to it.' };
     // A CNAME to <id>.cfargotunnel.com only works inside the tunnel's own account (else error 1014).
-    if (zone.accountId && zone.accountId !== state.tunnel.accountTag) {
+    if (zone.accountId && zone.accountId !== tunnel.accountTag) {
       return { hostname, status: 'conflict', detail: `${zone.name} is in a different Cloudflare account than the tunnel, so a tunnel CNAME would fail with error 1014. Move the domain into the tunnel's account or use a tunnel from that account.` };
     }
     const j = await cf('GET', `/zones/${zone.id}/dns_records?name=${encodeURIComponent(hostname)}`);
@@ -388,23 +566,53 @@ const dnsHostnames = () => [...new Set(state.rules.filter((r) => r.enabled && r.
 
 // --------------------------------------------------------------- apply ----
 
-async function writeIfChanged(name, content, mode) {
+// cloudflared (the hardened image runs as CLOUDFLARED_UID, not root) must be able to read the files,
+// but credentials.json holds the tunnel secret and must never end up world-readable:
+//   we are root          → chown to cloudflared's uid:gid, mode 0600
+//   we are cloudflared's uid → mode 0600
+//   another user         → group-share via CLOUDFLARED_GID, mode 0640
+// If none of that works, fail the apply with an explanation instead of falling back to 0644.
+async function setAccess(file, secret) {
+  const uid = process.getuid?.();
+  if (!secret) {
+    if (uid === 0) await fs.chown(file, CF_UID, CF_GID).catch(() => {});
+    return fs.chmod(file, 0o644);
+  }
+  try {
+    if (uid === undefined || uid === CF_UID) return await fs.chmod(file, 0o600);
+    if (uid === 0) { await fs.chown(file, CF_UID, CF_GID); return await fs.chmod(file, 0o600); }
+    await fs.chown(file, uid, CF_GID);   // only works if this process is in group CF_GID
+    return await fs.chmod(file, 0o640);
+  } catch (e) {
+    const fix = uid === 0
+      ? `Changing its owner failed even as root; the mounted directory may not support ownership changes (some network or Docker Desktop mounts). Use a local directory, or`
+      : `Run cloudflared-ui as root or as uid ${CF_UID}, add it to group ${CF_GID}, or`;
+    throw new Error(`Can't make ${path.basename(file).replace(/\.tmp$/, '')} readable by cloudflared (uid ${CF_UID}, gid ${CF_GID}) without making it ` +
+      `world-readable (${e.code || e.message}). ${fix} set CLOUDFLARED_UID/CLOUDFLARED_GID to match the cloudflared container.`);
+  }
+}
+
+async function writeIfChanged(name, content, { secret = false } = {}) {
   const p = path.join(CF_DIR, name);
   const current = existsSync(p) ? await fs.readFile(p, 'utf8') : null;
   if (content === null) {
     if (current !== null) { await fs.unlink(p); return true; }
     return false;
   }
-  if (current === content) return false;
-  const tmp = p + '.tmp';
-  await fs.writeFile(tmp, content, { mode });
-  if (process.getuid?.() === 0) {
-    // cloudflared (hardened image) runs as a non-root user and must be able to read these.
-    try { await fs.chown(tmp, CF_UID, CF_GID); } catch { await fs.chmod(tmp, 0o644); }
-  } else {
-    await fs.chmod(tmp, 0o644);
+  if (current === content) {
+    // Repair a secret left world-readable (e.g. by an older version) even when the content is unchanged.
+    if (secret && (await fs.stat(p)).mode & 0o007) await setAccess(p, true);
+    return false;
   }
-  await fs.rename(tmp, p);
+  const tmp = p + '.tmp';
+  try {
+    await fs.writeFile(tmp, content, { mode: 0o600 });   // start private; setAccess widens as needed
+    await setAccess(tmp, secret);
+    await fs.rename(tmp, p);
+  } catch (e) {
+    await fs.unlink(tmp).catch(() => {});
+    throw e;
+  }
   return true;
 }
 
@@ -418,32 +626,42 @@ async function apply() {
     const errs = validateAll();
     if (errs.length) throw Object.assign(new Error('Validation failed'), { status: 400, details: errs });
 
+    // Snapshot before the first await: edits made while this apply runs must neither leak
+    // into it halfway nor be recorded as applied — they stay pending for the next apply.
+    const desired = buildDesired();
+    const snapshot = appliedSnapshot(desired);
+    const tunnel = { ...state.tunnel };
+    const hostnames = state.settings.autoDns && state.settings.cfApiToken ? dnsHostnames() : [];
+
     await fs.mkdir(CF_DIR, { recursive: true });
-    const credChanged = await writeIfChanged('credentials.json', buildCredentials(), 0o600);
-    const cfgChanged = await writeIfChanged('config.yml', buildConfigYml(), 0o644);
+    const credChanged = await writeIfChanged('credentials.json', desired.credentials, { secret: true });
+    const cfgChanged = await writeIfChanged('config.yml', desired.configYml);
     step(true, cfgChanged || credChanged
       ? `Wrote ${[cfgChanged && 'config.yml', credChanged && 'credentials.json'].filter(Boolean).join(' and ')}`
       : 'Local files already up to date');
+    if (cfgChanged || credChanged) { state.restartPending = true; await saveState(); }
 
-    if (state.settings.mode === 'remote') {
-      const { accountTag, tunnelId } = state.tunnel;
-      await cf('PUT', `/accounts/${accountTag}/cfd_tunnel/${tunnelId}/configurations`, { config: buildRemoteConfig() });
+    if (desired.remote) {
+      await cf('PUT', `/accounts/${tunnel.accountTag}/cfd_tunnel/${tunnel.tunnelId}/configurations`, { config: desired.remote });
       step(true, 'Pushed ingress to Cloudflare (applied live, no restart needed)');
     }
 
-    if (state.settings.autoDns && state.settings.cfApiToken) {
-      for (const h of dnsHostnames()) {
-        const r = await dnsCheck(h, true);
-        step(['ok', 'created'].includes(r.status), `DNS ${h}: ${r.detail}`);
+    for (const h of hostnames) {
+      const r = await dnsCheck(h, true, tunnel);
+      step(['ok', 'created'].includes(r.status), `DNS ${h}: ${r.detail}`);
+    }
+
+    if (state.restartPending) {
+      try {
+        await restartContainer();
+        state.restartPending = false;
+        step(true, `Restarted container "${CONTAINER}"`);
+      } catch (e) {
+        step(false, `Could not restart "${CONTAINER}": ${e.message} — apply again or restart it manually`);
       }
     }
 
-    if (cfgChanged || credChanged) {
-      try { await restartContainer(); step(true, `Restarted container "${CONTAINER}"`); }
-      catch (e) { step(false, `Could not restart "${CONTAINER}": ${e.message} — restart it manually`); }
-    }
-
-    state.lastApplied = { at: new Date().toISOString(), hash: desiredHash() };
+    state.lastApplied = { at: new Date().toISOString(), hash: desired.hash, snapshot };
     await saveState();
     return { ok: steps.every((s) => s.ok), steps };
   } catch (e) {
@@ -470,6 +688,15 @@ function isAuthed(req) {
   if (!exp || exp < Date.now()) { if (sid) sessions.delete(sid); return false; }
   return true;
 }
+// Secure cookie flag when the browser is on HTTPS: TLS here, or a TLS-terminating proxy in front
+// (cloudflared, Traefik, nginx…) saying so in X-Forwarded-Proto. Trusting that header unchecked is
+// fine here: a forged "https" only adds Secure, and a browser on plain HTTP then just drops the cookie.
+function cookieAttrs(req) {
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  const secure = req.socket.encrypted || proto === 'https';
+  return `HttpOnly; SameSite=Strict; Path=/${secure ? '; Secure' : ''}`;
+}
+
 function safeEqual(a, b) {
   const ha = crypto.createHash('sha256').update(String(a)).digest();
   const hb = crypto.createHash('sha256').update(String(b)).digest();
@@ -480,14 +707,82 @@ function safeEqual(a, b) {
 
 const mask = (s) => (s ? s.slice(0, 4) + '…' + s.slice(-4) : '');
 
+// ------------------------------------------------------ change summary ----
+
+// What an apply put in place, to describe later edits ("2 services changed · loglevel info → debug").
+// No secrets: the tunnel is reduced to its ID plus a hash of the token.
+function appliedSnapshot(desired) {
+  const { cfApiToken, ...settings } = state.settings;
+  return {
+    rules: structuredClone(state.rules),
+    settings: structuredClone(settings),
+    tunnelId: state.tunnel?.tunnelId || null,
+    tokenHash: state.tunnel ? crypto.createHash('sha256').update(tokenOf(state.tunnel)).digest('hex') : null,
+    remoteYaml: desired.remote ? YAML.stringify(desired.remote) : null,
+  };
+}
+
+const ruleName = (r) => (r.hostname || '*') + (r.path ? ` ${r.path}` : '');
+const SETTING_LABELS = { mode: 'mode', loglevel: 'log level', protocol: 'protocol', catchAll: 'catch-all', warpRouting: 'WARP routing' };
+
+// Human-readable list of what changed since the last apply. Empty when unknown (never applied, or
+// applied by a version that didn't keep a snapshot) — the UI then shows its generic text.
+function changeSummary() {
+  const snap = state.lastApplied?.snapshot;
+  if (!snap) return [];
+  const out = [];
+  const tokenHash = state.tunnel ? crypto.createHash('sha256').update(tokenOf(state.tunnel)).digest('hex') : null;
+  if ((state.tunnel?.tunnelId || null) !== snap.tunnelId) out.push(state.tunnel ? 'tunnel changed' : 'tunnel removed');
+  else if (tokenHash !== snap.tokenHash) out.push('tunnel token replaced');
+
+  const before = new Map(snap.rules.map((r) => [r.id, r]));
+  const now = new Map(state.rules.map((r) => [r.id, r]));
+  const sig = (r) => JSON.stringify([r.hostname, r.path, r.service, r.originRequest]);
+  for (const r of state.rules) {
+    const b = before.get(r.id);
+    if (!b) out.push(`added ${ruleName(r)}`);
+    else if (sig(b) !== sig(r)) out.push(`changed ${ruleName(r)}`);
+    else if (b.enabled !== r.enabled) out.push(`${r.enabled ? 'enabled' : 'disabled'} ${ruleName(r)}`);
+  }
+  for (const b of snap.rules) if (!now.has(b.id)) out.push(`removed ${ruleName(b)}`);
+  const kept = (list, other) => list.filter((r) => other.has(r.id)).map((r) => r.id).join();
+  if (kept(snap.rules, now) !== kept(state.rules, before)) out.push('services reordered');
+
+  for (const [k, label] of Object.entries(SETTING_LABELS)) {
+    const a = snap.settings[k], b = state.settings[k];
+    if (a !== b) out.push(typeof b === 'boolean' ? `${label} ${b ? 'on' : 'off'}` : `${label} ${a} → ${b}`);
+  }
+  if (JSON.stringify(snap.settings.originRequest || {}) !== JSON.stringify(state.settings.originRequest || {})) out.push('default origin settings changed');
+  return out;
+}
+
+// Line diff (longest common subsequence) for the config preview. Configs are small: a few hundred lines at most.
+function lineDiff(oldText, newText) {
+  const a = oldText == null ? [] : oldText.split('\n'), b = newText.split('\n');   // no file yet: every line is new
+  const n = a.length, m = b.length;
+  if (n * m > 4e6) return null;                       // absurdly large: skip rather than burn CPU
+  const L = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) L[i][j] = a[i] === b[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  const out = [];
+  let i = 0, j = 0;
+  while (i < n || j < m) {
+    if (i < n && j < m && a[i] === b[j]) { out.push([' ', a[i]]); i++; j++; }
+    else if (i < n && (j >= m || L[i + 1][j] >= L[i][j + 1])) out.push(['-', a[i++]]);   // removals first, like diff -u
+    else out.push(['+', b[j++]]);
+  }
+  return out;
+}
+
 function publicState() {
   const s = state.settings;
   return {
     tunnel: state.tunnel ? { tunnelId: state.tunnel.tunnelId, accountTag: state.tunnel.accountTag, tokenPreview: mask(tokenOf(state.tunnel)) } : null,
     settings: { ...s, cfApiToken: undefined, hasApiToken: !!s.cfApiToken, apiTokenPreview: mask(s.cfApiToken) },
     rules: state.rules,
-    pending: !state.lastApplied || state.lastApplied.hash !== desiredHash(),
-    lastApplied: state.lastApplied,
+    pending: !state.lastApplied || state.lastApplied.hash !== desiredHash() || !!state.restartPending,
+    restartPending: !!state.restartPending,
+    lastApplied: state.lastApplied ? { at: state.lastApplied.at } : null,
+    changes: changeSummary(),
     validation: validateAll(),
     container: CONTAINER,
     authEnabled: !!UI_PASSWORD,
@@ -503,43 +798,80 @@ const route = (method, pattern, handler, { open = false } = {}) => {
 
 route('GET', '/api/session', (req) => ({ authRequired: !!UI_PASSWORD, authenticated: isAuthed(req) }), { open: true });
 
-let lastFail = 0;
-route('POST', '/api/login', async (req, res, { body }) => {
+// Login throttling per client IP (the socket address; X-Forwarded-For is spoofable, so behind a
+// reverse proxy all clients share one counter). After LOGIN_FREE_FAILS failures in a row the IP
+// is locked out for 1s, 2s, 4s … up to 15 min per further failure. Check, compare and count all
+// run synchronously (no await), so parallel requests can't slip past the lockout.
+const LOGIN_FREE_FAILS = 5;
+const LOGIN_MAX_LOCK = 15 * 60e3;
+const LOGIN_FORGET_AFTER = 60 * 60e3;   // a quiet hour resets the counter
+const loginFails = new Map();           // ip -> { n, last, until }
+
+route('POST', '/api/login', (req, res, { body }) => {
   if (!UI_PASSWORD) return { ok: true };
-  if (Date.now() - lastFail < 1000) await new Promise((r) => setTimeout(r, 1000));
+  const ip = req.socket.remoteAddress || 'unknown';
+  const now = Date.now();
+  let f = loginFails.get(ip);
+  if (f && now - f.last > LOGIN_FORGET_AFTER) { loginFails.delete(ip); f = null; }
+  if (f?.until > now) {
+    const secs = Math.ceil((f.until - now) / 1000);
+    res.setHeader('Retry-After', String(secs));
+    throw Object.assign(new Error(`Too many failed attempts. Try again in ${secs} s.`), { status: 429 });
+  }
   if (!safeEqual(body.password || '', UI_PASSWORD)) {
-    lastFail = Date.now();
+    f ??= { n: 0 };
+    f.n++;
+    f.last = now;
+    if (f.n >= LOGIN_FREE_FAILS) f.until = now + Math.min(1000 * 2 ** (f.n - LOGIN_FREE_FAILS), LOGIN_MAX_LOCK);
+    loginFails.set(ip, f);
+    if (loginFails.size > 10000) {      // bound memory: drop entries that are quiet and unlocked
+      for (const [k, v] of loginFails) if (now - v.last > LOGIN_FORGET_AFTER || !(v.until > now)) loginFails.delete(k);
+    }
+    if (f.n >= LOGIN_FREE_FAILS) console.warn(`Failed login from ${ip} (${f.n} in a row), locked for ${Math.round((f.until - now) / 1000)} s`);
     throw Object.assign(new Error('Wrong password'), { status: 401 });
   }
+  loginFails.delete(ip);
   const sid = crypto.randomBytes(32).toString('hex');
-  sessions.set(sid, Date.now() + SESSION_TTL);
-  res.setHeader('Set-Cookie', `cfui_sid=${sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_TTL / 1000}`);
+  for (const [k, exp] of sessions) if (exp < now) sessions.delete(k); // drop expired sessions
+  sessions.set(sid, now + SESSION_TTL);
+  res.setHeader('Set-Cookie', `cfui_sid=${sid}; ${cookieAttrs(req)}; Max-Age=${SESSION_TTL / 1000}`);
   return { ok: true };
 }, { open: true });
 
 route('POST', '/api/logout', (req, res) => {
   const sid = getSid(req);
   if (sid) sessions.delete(sid);
-  res.setHeader('Set-Cookie', 'cfui_sid=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');
+  res.setHeader('Set-Cookie', `cfui_sid=; ${cookieAttrs(req)}; Max-Age=0`);
   return { ok: true };
 }, { open: true });
 
 route('GET', '/api/state', () => publicState());
 
-route('GET', '/api/preview', () => ({
-  configYml: buildConfigYml(),
-  remote: state.settings.mode === 'remote' ? YAML.stringify(buildRemoteConfig()) : null,
-}));
+route('GET', '/api/preview', async () => {
+  const configYml = buildConfigYml();
+  const remote = state.settings.mode === 'remote' ? YAML.stringify(buildRemoteConfig()) : null;
+  const onDisk = await fs.readFile(path.join(CF_DIR, 'config.yml'), 'utf8').catch(() => null);
+  const lastRemote = state.lastApplied?.snapshot?.remoteYaml ?? null;
+  return {
+    configYml,
+    remote,
+    // config.yml: compared with the file cloudflared actually reads. Remote: with what the last apply pushed.
+    configDiff: onDisk === configYml ? [] : lineDiff(onDisk, configYml),
+    configOnDisk: onDisk !== null,
+    remoteDiff: remote && lastRemote !== remote ? lineDiff(lastRemote, remote) : [],
+  };
+});
 
 route('PUT', '/api/tunnel', async (req, res, { body }) => {
   state.tunnel = parseTunnelInput(body.token);
+  resetCfCaches();
   await saveState();
   return publicState();
 });
 
 route('GET', '/api/tunnel/token', () => ({ token: state.tunnel ? tokenOf(state.tunnel) : null }));
 
-route('DELETE', '/api/tunnel', async () => { state.tunnel = null; await saveState(); return publicState(); });
+route('DELETE', '/api/tunnel', async () => { state.tunnel = null; resetCfCaches(); await saveState(); return publicState(); });
 
 route('PUT', '/api/settings', async (req, res, { body }) => {
   const s = state.settings;
@@ -552,8 +884,10 @@ route('PUT', '/api/settings', async (req, res, { body }) => {
   }
   if (typeof body.warpRouting === 'boolean') s.warpRouting = body.warpRouting;
   if (typeof body.autoDns === 'boolean') s.autoDns = body.autoDns;
-  if (typeof body.cfApiToken === 'string') { s.cfApiToken = body.cfApiToken.trim(); zoneCache.at = 0; }
-  if (body.originRequest) s.originRequest = cleanOrigin(body.originRequest);
+  if (typeof body.cfApiToken === 'string') { s.cfApiToken = body.cfApiToken.trim(); resetCfCaches(); }
+  // Merge: the form only shows some fields; keep the others (e.g. imported from config.yml).
+  // Fields it does send as ''/false are cleared by cleanOrigin.
+  if (body.originRequest) s.originRequest = cleanOrigin({ ...s.originRequest, ...body.originRequest });
   await saveState();
   return publicState();
 });
@@ -585,6 +919,8 @@ function ruleFromBody(body, base = {}) {
 
 route('POST', '/api/rules', async (req, res, { body }) => {
   const r = ruleFromBody(body);
+  // Undo of a delete sends the old id back: keep it, so health/DNS state and the change summary line up.
+  if (typeof body.id === 'string' && /^[0-9a-f-]{36}$/i.test(body.id) && !state.rules.some((x) => x.id === body.id)) r.id = body.id;
   if (Number.isInteger(body.index)) state.rules.splice(body.index, 0, r); else state.rules.push(r);
   await saveState();
   return publicState();
@@ -615,20 +951,24 @@ route('POST', '/api/rules/reorder', async (req, res, { body }) => {
 
 route('POST', '/api/apply', async () => apply());
 
-route('POST', '/api/restart', async () => { await restartContainer(); return { ok: true }; });
+route('POST', '/api/restart', async () => {
+  await restartContainer();
+  if (state.restartPending) { state.restartPending = false; await saveState(); }
+  return { ok: true };
+});
 
 // Tunnel name + connected Cloudflare data centers (needs an API token), cached briefly.
-let edgeCache = { at: 0, key: '', data: null };
 async function edgeInfo() {
   if (!state.settings.cfApiToken || !state.tunnel) return null;
   const key = state.tunnel.tunnelId;
   if (edgeCache.key === key && Date.now() - edgeCache.at < 30000) return edgeCache.data;
+  const gen = cfGen;
   const t = (await cf('GET', `/accounts/${state.tunnel.accountTag}/cfd_tunnel/${state.tunnel.tunnelId}`)).result;
   const data = {
     name: t.name, status: t.status, remoteConfig: t.remote_config,
     colos: [...new Set((t.connections || []).map((c) => c.colo_name))],
   };
-  edgeCache = { at: Date.now(), key, data };
+  if (gen === cfGen) edgeCache = { at: Date.now(), key, data };
   return data;
 }
 
@@ -643,7 +983,12 @@ route('GET', '/api/status', async () => {
           exitCode: c.State.ExitCode, error: c.State.Error || null,
         };
       })
-      .catch((e) => { out.containerError = e.status === 404 ? `Container "${CONTAINER}" not found` : e.message; }),
+      .catch((e) => {
+        out.containerError = e.status === 404 ? `Docker has no container named "${CONTAINER}" (set CLOUDFLARED_CONTAINER if it has another name).` : e.message;
+        // not_found: Docker answered 404 · refused: Docker or the socket proxy answered with another error
+        // · unreachable: no answer at all (not running, wrong DOCKER_HOST, network, TLS, timeout)
+        out.containerErrorKind = e.status === 404 ? 'not_found' : e.status ? 'refused' : 'unreachable';
+      }),
     fetch(`${METRICS_URL}/ready`, { signal: AbortSignal.timeout(3000) })
       .then(async (r) => { out.ready = await r.json().catch(() => ({ status: r.status })); })
       .catch(() => { out.readyError = `Metrics endpoint ${METRICS_URL} not reachable`; }),
@@ -719,17 +1064,44 @@ async function checkOrigin(r) {
 }
 
 // End-to-end: the public hostname through Cloudflare's edge and the tunnel.
+// Path regex → a concrete URL path that it matches, or null. Handles the common shapes
+// (^/api, /api/.*, ^/static/, \.php$-free literals); anything fancier is not guessed.
+function samplePath(rx) {
+  if (!rx) return '/';
+  const lit = rx.replace(/^\^/, '').replace(/(\.\*)?\$?$/, '').replace(/\\([./-])/g, '$1');
+  if (!/^\/[\w./~-]*$/.test(lit)) return null;
+  try { return new RegExp(rx).test(lit) ? lit : null; } catch { return null; }
+}
+
+const hostMatches = (pattern, host) => !pattern || pattern === host || (pattern.startsWith('*.') && host.endsWith(pattern.slice(1)));
+
+// The rule cloudflared would actually pick for host+path (first match wins), or undefined.
+function firstMatchingRule(host, p) {
+  return state.rules.find((x) => {
+    if (!x.enabled || !hostMatches(x.hostname, host)) return false;
+    if (!x.path) return true;
+    try { return new RegExp(x.path).test(p); } catch { return false; }
+  });
+}
+
 async function checkPublic(r) {
   if (!r.hostname) return { state: 'na', detail: 'No hostname' };
   if (r.hostname.startsWith('*.')) return { state: 'na', detail: 'Wildcard hostname' };
-  if (!/^(https?|unix)/.test(r.service)) return { state: 'na', detail: 'Non-HTTP service (needs cloudflared access on the client)' };
-  const p = r.path && /^\^?\/[\w./-]*$/.test(r.path) ? r.path.replace(/^\^/, '') : '/';
+  if (!/^(https?:|unix|http_status:|hello_world)/.test(r.service)) return { state: 'na', detail: 'Non-HTTP service (needs cloudflared access on the client)' };
+  const p = samplePath(r.path);
+  if (p === null) return { state: 'na', detail: `Can't derive a URL from path regex "${r.path}" to check` };
+  const winner = firstMatchingRule(r.hostname, p);
+  if (winner && winner.id !== r.id) {
+    return { state: 'na', detail: `https://${r.hostname}${p} is handled by an earlier rule (${winner.hostname || '*'}${winner.path ? ' ' + winner.path : ''} → ${winner.service}); move this rule up?` };
+  }
   const res = await probeHttp(`https://${r.hostname}${p}`);
   if (res.error) return { state: 'down', detail: errText(res.error), ms: res.ms };
   const c = res.code;
   // 502/503/504/530 from Cloudflare = tunnel or origin unreachable (error 1033 etc.)
   let st = 'up', detail = `HTTP ${c}`;
-  if ([502, 503, 504, 530].includes(c) && res.cfRay) { st = 'down'; detail = `HTTP ${c}: Cloudflare can't reach the origin through the tunnel`; }
+  const fixed = r.service.match(/^http_status:(\d+)/);
+  if (fixed && c === Number(fixed[1])) detail += ' (the configured status, reachable)';
+  else if ([502, 503, 504, 530].includes(c) && res.cfRay) { st = 'down'; detail = `HTTP ${c}: Cloudflare can't reach the origin through the tunnel`; }
   else if (c >= 500) st = 'degraded';
   else if (c === 401 || c === 403 || (c >= 300 && c < 400)) detail += ' (redirect/auth, reachable)';
   return { state: st, code: c, ms: res.ms, detail };
@@ -743,25 +1115,36 @@ function overallState(o, p) {
   return 'na';
 }
 
-const healthCache = new Map(); // key -> { at, result }
+const healthCache = new Map(); // rule id -> { at, sig, result }; only enabled rules are kept
 route('GET', '/api/health', async (req, res, { query }) => {
   const force = query.get('force') === '1';
   const rules = state.rules.filter((r) => r.enabled);
   const results = await Promise.all(rules.map(async (r) => {
-    const key = `${r.id}|${r.hostname}|${r.path}|${r.service}|${JSON.stringify(r.originRequest)}`;
-    const c = healthCache.get(key);
-    if (!force && c && Date.now() - c.at < 20000) return c.result;
+    const sig = JSON.stringify([r.hostname, r.path, r.service, r.originRequest, state.rules.map((x) => x.id)]);
+    const c = healthCache.get(r.id);
+    if (!force && c && c.sig === sig && Date.now() - c.at < 20000) return c.result;
     const [origin, pub] = await Promise.all([checkOrigin(r).catch((e) => ({ state: 'down', detail: e.message })), checkPublic(r)]);
     const result = { id: r.id, origin, public: pub, state: overallState(origin, pub), checkedAt: new Date().toISOString() };
-    healthCache.set(key, { at: Date.now(), result });
+    healthCache.set(r.id, { at: Date.now(), sig, result });
     return result;
   }));
+  const live = new Set(rules.map((r) => r.id));
+  for (const id of healthCache.keys()) if (!live.has(id)) healthCache.delete(id);
   return { results };
 });
 
 route('GET', '/api/logs', async (req, res, { query }) => {
   const tail = Math.min(Math.max(parseInt(query.get('tail') || '300', 10) || 300, 10), 5000);
-  const buf = await dockerRequest('GET', `/containers/${encodeURIComponent(CONTAINER)}/logs?stdout=1&stderr=1&timestamps=1&tail=${tail}`, { raw: true });
+  // since: the RFC3339Nano timestamp of the newest line the browser has. Docker wants "<unix secs>.<nanos>";
+  // converted by hand because a JS Date would drop the nanoseconds.
+  let since = '';
+  if (query.get('since')) {
+    const m = query.get('since').match(/^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z$/);
+    const secs = m && Date.parse(m[1] + 'Z') / 1000;
+    if (!Number.isFinite(secs)) throw Object.assign(new Error('Invalid since timestamp'), { status: 400 });
+    since = `&since=${secs}.${(m[2] || '').padEnd(9, '0')}`;
+  }
+  const buf = await dockerRequest('GET', `/containers/${encodeURIComponent(CONTAINER)}/logs?stdout=1&stderr=1&timestamps=1&tail=${tail}${since}`, { raw: true });
   return { logs: demuxLogs(buf) };
 });
 
@@ -803,8 +1186,36 @@ async function readBody(req) {
   catch { throw Object.assign(new Error('Invalid JSON'), { status: 400 }); }
 }
 
-const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, 'http://x');
+const server = http.createServer((req, res) => {
+  // An exception escaping this async handler would be an unhandled rejection, which exits Node:
+  // one malformed request (e.g. `GET http://[`) used to take the whole server down.
+  handle(req, res).catch((e) => {
+    console.error(e);
+    if (!res.headersSent) send(res, 500, { error: 'Internal error' }); else res.destroy();
+  });
+});
+
+// DNS-rebinding guard. A rebinding attack makes the victim's browser send the attacker's domain in
+// the Host header, so checking Host blocks it. Enforced when UI_ALLOWED_HOSTS is set, and by default
+// when there is no password (then only IPs and localhost are accepted). With a password and no list,
+// a rebound page has no session cookie anyway, so the check is skipped to keep existing setups working.
+const HOST_CHECK = UI_ALLOWED_HOSTS.includes('*') ? false : UI_ALLOWED_HOSTS.length > 0 || !UI_PASSWORD;
+
+function hostAllowed(hostHeader) {
+  if (!HOST_CHECK || hostHeader === undefined) return true;   // no Host header: not a browser
+  const h = hostHeader.toLowerCase().replace(/:\d+$/, '').replace(/^\[(.*)\]$/, '$1');
+  if (net.isIP(h) || h === 'localhost' || h.endsWith('.localhost')) return true;
+  return UI_ALLOWED_HOSTS.some((a) => a === h || (a.startsWith('*.') && h.endsWith(a.slice(1))));
+}
+
+async function handle(req, res) {
+  if (!hostAllowed(req.headers.host)) {
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end(`Host "${req.headers.host}" is not allowed. Add it to UI_ALLOWED_HOSTS (comma-separated), ` +
+      `or set UI_PASSWORD. This protects the UI against DNS rebinding.\n`);
+  }
+  let url;
+  try { url = new URL(req.url, 'http://x'); } catch { res.writeHead(400); return res.end('Bad request'); }
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
 
@@ -818,7 +1229,10 @@ const server = http.createServer(async (req, res) => {
     }
     try {
       const m = url.pathname.match(r.re);
-      const params = Object.fromEntries(r.keys.map((k, i) => [k, decodeURIComponent(m[i + 1])]));
+      const params = Object.fromEntries(r.keys.map((k, i) => {
+        try { return [k, decodeURIComponent(m[i + 1])]; }
+        catch { throw Object.assign(new Error('Malformed URL'), { status: 400 }); }
+      }));
       const body = req.method === 'GET' ? {} : await readBody(req);
       send(res, 200, await r.handler(req, res, { body, params, query: url.searchParams }));
     } catch (e) {
@@ -835,12 +1249,48 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(404); return res.end('Not found');
   }
   res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
-  createReadStream(file).pipe(res);
-});
+  createReadStream(file).on('error', () => res.destroy()).pipe(res);
+}
 
-await loadState();
-server.listen(PORT, () => {
-  console.log(`cloudflared-ui listening on :${PORT}`);
-  console.log(`  managing container "${CONTAINER}", writing to ${CF_DIR}`);
-  if (!UI_PASSWORD) console.warn('  WARNING: UI_PASSWORD is not set — the UI is open to anyone who can reach it.');
-});
+// --------------------------------------------------------------- main ----
+
+// Start only when run as `node server.js`; tests import this module for its pure functions.
+const isMain = !!process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMain) {
+  await loadState();
+  server.listen(PORT, () => {
+    console.log(`cloudflared-ui listening on :${PORT}`);
+    console.log(`  managing container "${CONTAINER}", writing to ${CF_DIR}`);
+    if (!UI_PASSWORD) console.warn('  WARNING: UI_PASSWORD is not set — the UI is open to anyone who can reach it.');
+    console.log(HOST_CHECK
+      ? `  Accepting requests for: IP addresses, localhost${UI_ALLOWED_HOSTS.length ? ', ' + UI_ALLOWED_HOSTS.join(', ') : ''} (UI_ALLOWED_HOSTS)`
+      : '  Host header check: off' + (UI_ALLOWED_HOSTS.includes('*') ? ' (UI_ALLOWED_HOSTS=*)' : ' (password set; set UI_ALLOWED_HOSTS to enable)'));
+  });
+
+  // Node as PID 1 in a container gets no default SIGTERM handling, so `docker stop` used to wait 10 s
+  // and then SIGKILL — possibly mid-write. Shut down cleanly instead: stop accepting connections,
+  // let pending state saves reach disk, then exit. (An interrupted apply is safe: restartPending is
+  // persisted and the next apply finishes the job.)
+  let shuttingDown = false;
+  for (const sig of ['SIGTERM', 'SIGINT']) {
+    process.on(sig, async () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      console.log(`${sig} received, shutting down`);
+      setTimeout(() => { console.warn('Shutdown timed out, exiting'); process.exit(1); }, 5000).unref();
+      server.close();
+      server.closeIdleConnections();          // keep-alive sockets would otherwise hold close() open
+      await saveQueue.catch(() => {});
+      process.exit(0);
+    });
+  }
+}
+
+export {
+  parseTunnelInput, tokenOf, cleanOrigin, fromCfOrigin, toCfOrigin, parseDuration, goRegexError,
+  buildIngress, buildConfigYml, buildRemoteConfig, buildCredentials, validateRule, validateAll,
+  samplePath, demuxLogs, DEFAULT_SETTINGS, changeSummary, lineDiff,
+};
+// Test hook: the build/validate functions read the module-level `state`.
+export const _setStateForTests = (s) => { state = s; };
