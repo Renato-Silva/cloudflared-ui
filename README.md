@@ -63,7 +63,13 @@ docker network connect cloudflared-docker cloudflared-ui
 ```
 
 Open `http://<host>:8080` and log in with `UI_PASSWORD`. On first start, any existing
-`/opt/cloudflared/config.yml` and its credentials file are imported.
+`/opt/cloudflared/config.yml` and its credentials file are imported. Options the UI doesn't manage (for example
+`originRequest.proxyAddress` or top-level `retries`) are not imported; the log lists them, because the first apply
+rewrites config.yml without them.
+
+If `/data/state.json` is ever unreadable, the UI doesn't crash-loop: it moves the file to `state.json.corrupt-<time>`,
+logs an error, and imports `config.yml` again as on first start. The Cloudflare API token, notes and disabled services
+then have to be re-entered (or copied from the moved file).
 
 To update: `docker compose pull && docker compose up -d` (or `docker pull` + recreate the container).
 
@@ -125,7 +131,7 @@ API token permissions: `Account · Cloudflare Tunnel · Edit`, `Zone · DNS · E
 
 | Variable | Default | |
 |---|---|---|
-| `UI_PASSWORD` | *(empty = no login)* | Set this. The UI holds your tunnel secret |
+| `UI_PASSWORD` | *(empty = no login)* | Set this. The UI holds your tunnel secret. Login sessions last 7 days but live in memory only, so every restart of the UI container (including an image update) logs everyone out |
 | `UI_ALLOWED_HOSTS` | *(empty)* | Host names the UI is reached under, e.g. `nas.lan,ui.example.com,*.home.arpa` (`*` = any). Blocks DNS rebinding. Enforced when set, and always when `UI_PASSWORD` is empty (then only IPs and `localhost` work by default) |
 | `CLOUDFLARED_CONTAINER` | `cloudflared` | Container to restart / read logs from |
 | `METRICS_URL` | `http://cloudflared:2000` | cloudflared metrics (`metrics: 0.0.0.0:2000` is written into config.yml) |

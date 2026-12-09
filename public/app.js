@@ -46,6 +46,12 @@ function toast(msg, err = false, action = null) {
 
 const fail = (e) => toast(e.message + (e.details ? '\n' + e.details.join('\n') : ''), true);
 
+// Wraps an async event handler so a failed request shows an error toast instead of vanishing as an
+// unhandled rejection. A 401 already switched to the login screen inside api(), so no toast then.
+const guarded = (fn) => async (...args) => {
+  try { await fn(...args); } catch (e) { if (!loggedOut()) fail(e); }
+};
+
 // --------------------------------------------------------------- auth ----
 
 const loggedOut = () => $('#app').classList.contains('hidden');
@@ -70,7 +76,9 @@ $('#login-form').addEventListener('submit', async (e) => {
   } catch (err) { $('#login-error').textContent = err.message; }
 });
 
-$('#logout').addEventListener('click', async () => { await api('POST', '/api/logout'); showLogin(); });
+// The session cookie is HttpOnly, so only the server can end the session. If the request fails, say so
+// and stay: showing the login screen while the session is still valid would only look like a logout.
+$('#logout').addEventListener('click', guarded(async () => { await api('POST', '/api/logout'); showLogin(); }));
 
 // ------------------------------------------------------------- render ----
 
@@ -294,6 +302,11 @@ function renderHero() {
     if (c?.running) sub.push(`<span>Up ${uptime(c.startedAt)}</span>`);
     // Tunnel looks fine via metrics, but restarts and logs won't work without Docker: say so.
     if (!c && st.ready && st.containerError) detail = `${noDocker || "Can't reach Docker"}, so restarting cloudflared and reading its logs won't work: ${st.containerError}`;
+    // Local mode on a remotely-managed tunnel: it may run fine, but with Cloudflare's services, not ours.
+    if (S.settings.mode === 'local' && st.edge?.remoteConfig) {
+      if (state === 'up') { state = 'degraded'; title = 'Connected, but ignoring config.yml'; }
+      detail = [detail, LOCAL_MODE_CONFLICT].filter(Boolean).join(' ');
+    }
   }
   if (S.tunnel) {
     sub.push(`<span><button type="button" class="chip" data-detail="${S.settings.mode === 'remote'
@@ -311,6 +324,9 @@ function renderHero() {
   $('#ov-hero-detail').classList.toggle('hidden', !detail);
   $('#ov-hero-sub').innerHTML = sub.join('');
 }
+
+const LOCAL_MODE_CONFLICT = 'This tunnel is remotely managed, so cloudflared uses the configuration stored on Cloudflare ' +
+  'and ignores the services in config.yml. Switch to Remote mode in Settings, or use a tunnel created with "cloudflared tunnel create".';
 
 // Status in the browser tab (title + favicon colour), so a problem shows even in a background tab.
 const TAB_MARK = { up: '✓', degraded: '⚠', down: '✕', na: '' };
@@ -419,19 +435,21 @@ function renderTunnel() {
       <button class="btn small" id="copy-token">Copy token</button>
       <button class="btn small danger" id="remove-tunnel">Remove</button>
     </div>`;
-  $('#reveal-token').onclick = async (e) => {
+  // guarded(): these awaited api() calls used to fail silently (unhandled rejection, no message).
+  $('#reveal-token').onclick = guarded(async (e) => {
+    const btn = e.currentTarget;
     const { token } = await api('GET', '/api/tunnel/token');
     $('#token-val').innerHTML = `<div class="token-box">${esc(token)}</div>`;
-    e.target.remove();
-  };
-  $('#copy-token').onclick = async () => {
+    btn.remove();
+  });
+  $('#copy-token').onclick = guarded(async () => {
     const { token } = await api('GET', '/api/tunnel/token');
     await copy(token);
-  };
-  $('#remove-tunnel').onclick = async () => {
+  });
+  $('#remove-tunnel').onclick = guarded(async () => {
     if (!confirm('Remove the tunnel token? cloudflared will stop working after the next apply.')) return;
     setState(await api('DELETE', '/api/tunnel'));
-  };
+  });
 }
 
 function renderSettings() {
@@ -672,6 +690,11 @@ $('#settings-form').addEventListener('submit', async (e) => {
     },
   };
   if (f.cfApiToken.value.trim()) body.cfApiToken = f.cfApiToken.value.trim();
+  // Pushing a config in Remote mode made the tunnel remotely managed; cloudflared keeps using that config.
+  if (S.settings.mode === 'remote' && body.mode === 'local' && S.lastApplied && !confirm(
+    'Switch to Local mode?\n\nIf this tunnel already has a configuration on Cloudflare (from an earlier Remote-mode apply ' +
+    'or the dashboard), cloudflared keeps using that and ignores config.yml, so your services won\'t change. ' +
+    'Local mode only works with tunnels created by "cloudflared tunnel create" that were never managed remotely.')) return;
   try {
     setSettingsDirty(false);
     setState(await api('PUT', '/api/settings', body));
@@ -696,7 +719,8 @@ $('#verify-btn').addEventListener('click', async () => {
     const r = await api('POST', '/api/cf/verify');
     const parts = [`Token ${r.status}.`];
     if (r.tunnel) {
-      parts.push(`Tunnel "${r.tunnel.name}" (${r.tunnel.status}) is ${r.tunnel.remoteConfig ? '<b>remotely managed</b>, so use Remote mode' : '<b>locally managed</b>, so use Local mode'}.`);
+      parts.push(`Tunnel "${esc(r.tunnel.name)}" (${esc(r.tunnel.status)}) is ${r.tunnel.remoteConfig ? '<b>remotely managed</b>, so use Remote mode' : '<b>locally managed</b>, so use Local mode'}.`);
+      if (r.modeConflict) parts.push(`<br><strong class="i-err">⚠ ${esc(r.modeConflict)}</strong>`);
     } else if (r.tunnelError) parts.push(`Tunnel lookup failed: ${esc(r.tunnelError)}`);
     if (r.zones) parts.push(`Zones: ${r.zones.map(esc).join(', ') || 'none'}.`);
     else if (r.zonesError) parts.push(`Zone listing failed: ${esc(r.zonesError)}`);

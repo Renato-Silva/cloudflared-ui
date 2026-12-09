@@ -16,5 +16,6 @@ COPY public ./public
 # executes user input.
 EXPOSE 8080
 VOLUME ["/data"]
-HEALTHCHECK --interval=30s --timeout=3s CMD wget -qO- http://127.0.0.1:8080/api/session >/dev/null || exit 1
+# Shell form, so a changed PORT is picked up at run time.
+HEALTHCHECK --interval=30s --timeout=3s CMD wget -qO- "http://127.0.0.1:${PORT:-8080}/api/session" >/dev/null || exit 1
 CMD ["node", "server.js"]

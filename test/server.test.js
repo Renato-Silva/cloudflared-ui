@@ -6,7 +6,8 @@ import { createHash } from 'node:crypto';
 import {
   parseTunnelInput, tokenOf, cleanOrigin, fromCfOrigin, toCfOrigin, parseDuration, goRegexError,
   buildIngress, buildConfigYml, buildRemoteConfig, buildCredentials, validateRule, validateAll,
-  samplePath, demuxLogs, DEFAULT_SETTINGS, _setStateForTests, changeSummary, lineDiff,
+  samplePath, demuxLogs, DEFAULT_SETTINGS, _setStateForTests, changeSummary, lineDiff, isJsonContentType, reorderRules, isRemotelyManaged, localModeConflict, healthSig,
+  translateGoRegex, goRegExp, firstMatchingRule, unsupportedImportKeys, stateFileProblem, ruleFromBody,
 } from '../server.js';
 
 const TUNNEL_ID = '11111111-2222-3333-4444-555555555555';
@@ -203,4 +204,184 @@ describe('lineDiff (#7)', () => {
     assert.deepEqual(lineDiff('a\nb\nc', 'a\nB\nc\nd'), [[' ', 'a'], ['-', 'b'], ['+', 'B'], [' ', 'c'], ['+', 'd']]));
   test('no file yet: everything is added, nothing removed', () => assert.deepEqual(lineDiff(null, 'x\ny'), [['+', 'x'], ['+', 'y']]));
   test('identical: all context', () => assert.ok(lineDiff('a\nb', 'a\nb').every(([t]) => t === ' ')));
+});
+
+describe('isJsonContentType (CSRF guard)', () => {
+  test('accepts JSON, with or without parameters and in any case', () => {
+    for (const ct of ['application/json', 'application/json; charset=utf-8', ' Application/JSON ;charset=UTF-8']) assert.ok(isJsonContentType(ct), ct);
+  });
+  test('rejects simple (no-preflight) types that merely mention application/json', () => {
+    for (const ct of ['text/plain; x=application/json', 'text/plain;application/json', 'application/x-www-form-urlencoded; a=application/json',
+      'multipart/form-data; boundary=application/json', 'application/jsonp', undefined, '']) assert.ok(!isJsonContentType(ct), String(ct));
+  });
+});
+
+describe('reorderRules', () => {
+  const rules = [rule({ id: 'A', hostname: 'a.example.com' }), rule({ id: 'B', hostname: 'b.example.com' }), rule({ id: 'C', hostname: 'c.example.com' })];
+  const ids = (list) => list.map((r) => r.id);
+  test('reorders when every rule is named once', () => assert.deepEqual(ids(reorderRules(rules, ['C', 'A', 'B'])), ['C', 'A', 'B']));
+  test('rejects a duplicate that keeps the length right (would drop a rule)', () =>
+    assert.throws(() => reorderRules(rules, ['A', 'A', 'B']), { status: 400 }));
+  test('rejects missing, unknown and extra ids', () => {
+    for (const bad of [['A', 'B'], ['A', 'B', 'X'], ['A', 'B', 'C', 'C'], [], undefined, 'ABC', { 0: 'A' }]) {
+      assert.throws(() => reorderRules(rules, bad), { status: 400 }, JSON.stringify(bad));
+    }
+  });
+  test('does not modify the input', () => { reorderRules(rules, ['B', 'C', 'A']); assert.deepEqual(ids(rules), ['A', 'B', 'C']); });
+});
+
+describe('parseTunnelInput errors are client errors (400)', () => {
+  const b64 = (s) => Buffer.from(s).toString('base64');
+  test('malformed credentials JSON gets a readable message', () =>
+    assert.throws(() => parseTunnelInput('{bad'), { status: 400, message: /^Credentials JSON is not valid JSON/ }));
+  test('valid JSON that is not an object', () => {
+    for (const s of [b64('null'), b64('5'), b64('"x"'), b64('[]')]) assert.throws(() => parseTunnelInput(s), { status: 400, message: /Not a valid tunnel token/ }, s);
+  });
+  test('every other rejection carries status 400', () => {
+    for (const s of ['not a token', JSON.stringify({ a: 'x', t: TUNNEL_ID }), JSON.stringify({ a: 'x', t: 'nope', s: 'y' }), JSON.stringify({ a: 'x', t: 42, s: 'y' })]) {
+      assert.throws(() => parseTunnelInput(s), { status: 400 }, s);
+    }
+  });
+});
+
+describe('remotely-managed tunnel in Local mode', () => {
+  test('isRemotelyManaged prefers config_src and falls back to the deprecated remote_config', () => {
+    assert.equal(isRemotelyManaged({ config_src: 'cloudflare' }), true);
+    assert.equal(isRemotelyManaged({ config_src: 'local', remote_config: true }), false);
+    assert.equal(isRemotelyManaged({ remote_config: true }), true);
+    assert.equal(isRemotelyManaged({}), false);
+    assert.equal(isRemotelyManaged(null), false);
+  });
+  test('localModeConflict warns only for Local mode on a remotely-managed tunnel', () => {
+    assert.match(localModeConflict('local', true), /remotely managed/);
+    assert.equal(localModeConflict('local', false), null);
+    assert.equal(localModeConflict('remote', true), null);
+    assert.equal(localModeConflict('local', undefined), null);
+  });
+});
+
+describe('healthSig (health cache key)', () => {
+  const setup = (rules, originRequest = {}) => _setStateForTests({ tunnel: null, settings: { ...DEFAULT_SETTINGS, originRequest }, rules, lastApplied: null });
+  const A = () => rule({ id: 'A', hostname: 'x.example.com' });
+  const B = () => rule({ id: 'B', hostname: 'x.example.com', path: '^/api' });
+  const sigOfB = (rules, or) => { setup(rules, or); return healthSig(rules.find((r) => r.id === 'B')); };
+
+  test('stable when nothing relevant changes', () => assert.equal(sigOfB([A(), B()]), sigOfB([A(), B()])));
+  test('changes when an earlier rule is disabled', () =>
+    assert.notEqual(sigOfB([A(), B()]), sigOfB([{ ...A(), enabled: false }, B()])));
+  test('changes when an earlier rule\'s host or path is edited', () => {
+    const base = sigOfB([A(), B()]);
+    assert.notEqual(base, sigOfB([{ ...A(), hostname: 'y.example.com' }, B()]));
+    assert.notEqual(base, sigOfB([{ ...A(), path: '^/static' }, B()]));
+  });
+  test('changes when rules are reordered', () => assert.notEqual(sigOfB([A(), B()]), sigOfB([B(), A()])));
+  test('changes with the default origin settings', () => assert.notEqual(sigOfB([A(), B()]), sigOfB([A(), B()], { noTLSVerify: true })));
+  test('ignores what cannot affect the result: notes, other rules\' services, disabled rules\' details', () => {
+    const C = (h) => ({ ...rule({ id: 'C', hostname: h }), enabled: false });
+    assert.equal(sigOfB([A(), B(), C('c.example.com')]), sigOfB([{ ...A(), service: 'http://other:81', note: 'n' }, B(), C('d.example.com')]));
+  });
+});
+
+describe('goRegExp: matching like cloudflared (Go regexp)', () => {
+  const m = (rx, s) => goRegExp(rx).test(s);
+  test('leading (?i) becomes a JS flag (new RegExp threw on it)', () => {
+    assert.ok(m('(?i)^/API', '/api/users'));
+    assert.ok(!m('^/API', '/api'));
+  });
+  test('. excludes only \\n, unless (?s)', () => {
+    assert.ok(m('^/a.b$', '/a\rb'));
+    assert.ok(!m('^/a.b$', '/a\nb'));
+    assert.ok(m('(?s)^/a.b$', '/a\nb'));
+  });
+  test('\\s is ASCII whitespace only', () => { assert.ok(m('/a\\sb', '/a b')); assert.ok(!m('/a\\sb', '/a\u00a0b')); });
+  test('POSIX classes', () => {
+    assert.ok(m('^/[[:alpha:]]+$', '/abc'));
+    assert.ok(!m('^/[[:alpha:]]+$', '/ab1'));
+    assert.ok(m('^/[[:digit:]_]+$', '/1_2'));
+  });
+  test('escapes: \\x{…}, \\xHH, \\A \\z, \\Q…\\E, \\a', () => {
+    assert.ok(m('^/\\x{263a}$', '/\u263a'));
+    assert.ok(m('^/\\x41$', '/A'));
+    assert.ok(m('\\A/a\\z', '/a'));
+    assert.ok(m('^/\\Qa.b\\E$', '/a.b') && !m('^/\\Qa.b\\E$', '/axb'));
+    assert.ok(m('\\a', '\x07'));
+  });
+  test('named groups (?P<n>…)', () => assert.ok(m('^/(?P<v>v\\d+)/', '/v2/x')));
+  test('valid Go without an exact JS equivalent gives null, not a wrong answer', () => {
+    for (const rx of ['(?i:/api)', '^/a(?i)b', '(?U)a+', '\\pL', '[[:^alpha:]]', '\\x{1F600}', '(?-i)a', '[\\S]']) {
+      const t = translateGoRegex(rx);
+      assert.equal(t.error, null, rx);
+      assert.equal(t.js, null, rx);
+      assert.equal(goRegExp(rx), null, rx);
+    }
+  });
+  test('invalid Go gives null', () => assert.equal(goRegExp('(?=x)'), null));
+  test('an unknown POSIX class is rejected, as Go does', () => assert.match(goRegexError('[[:foo:]]'), /unknown character class/));
+});
+
+describe('firstMatchingRule / samplePath with Go-only syntax', () => {
+  const setup = (rules) => _setStateForTests({ tunnel: null, settings: { ...DEFAULT_SETTINGS }, rules, lastApplied: null });
+  test('samplePath sees through a leading (?i)', () => assert.equal(samplePath('(?i)^/api'), '/api'));
+  test('an earlier (?i) rule wins (it used to be skipped as "matches nothing")', () => {
+    setup([rule({ id: 'ci', hostname: 'x.example.com', path: '(?i)^/API' }), rule({ id: 'api', hostname: 'x.example.com', path: '^/api' })]);
+    assert.deepEqual(firstMatchingRule('x.example.com', '/api'), { rule: rule({ id: 'ci', hostname: 'x.example.com', path: '(?i)^/API' }) });
+  });
+  test('an earlier rule that cannot be evaluated makes the answer unsure', () => {
+    setup([rule({ id: 'u', hostname: 'x.example.com', path: '(?i:^/api)' }), rule({ id: 'api', hostname: 'x.example.com', path: '^/api' })]);
+    const w = firstMatchingRule('x.example.com', '/api');
+    assert.equal(w.rule.id, 'u');
+    assert.equal(w.unsure, true);
+  });
+  test('disabled and other-host rules are skipped; no match gives {}', () => {
+    setup([{ ...rule({ id: 'off', hostname: 'x.example.com' }), enabled: false }, rule({ id: 'y', hostname: 'y.example.com' })]);
+    assert.deepEqual(firstMatchingRule('x.example.com', '/'), {});
+  });
+});
+
+describe('unsupportedImportKeys (options lost on import)', () => {
+  test('lists unknown top-level keys, origin options and rule keys, with where they were', () => {
+    const cfg = {
+      tunnel: 'x', 'credentials-file': '/c.json', metrics: ':2000', loglevel: 'info', retries: 5, 'grace-period': '30s',
+      originRequest: { connectTimeout: '10s', proxyAddress: '127.0.0.1' },
+      ingress: [
+        { hostname: 'a.example.com', service: 'http://a', originRequest: { noTLSVerify: true, matchSNItoHost: true, access: { required: true } } },
+        { path: '^/x', service: 'http://b', unknownRuleKey: 1 },
+        { service: 'http_status:404', originRequest: { noTLSVerify: true } },
+      ],
+    };
+    assert.deepEqual(unsupportedImportKeys(cfg), [
+      'retries', 'grace-period', 'originRequest.proxyAddress',
+      'ingress[a.example.com].originRequest.matchSNItoHost', 'ingress[^/x].unknownRuleKey', 'ingress[catch-all].originRequest.noTLSVerify',
+    ]);
+  });
+  test('a fully supported config drops nothing', () =>
+    assert.deepEqual(unsupportedImportKeys({ loglevel: 'info', ingress: [{ hostname: 'a.example.com', service: 'http://a' }, { service: 'http_status:404' }] }), []));
+  test('tolerates odd input', () => {
+    assert.deepEqual(unsupportedImportKeys({}), []);
+    assert.deepEqual(unsupportedImportKeys({ ingress: 'nope', originRequest: 'x' }), []);
+    assert.deepEqual(unsupportedImportKeys({ ingress: [null, 5] }), []);
+  });
+});
+
+describe('stateFileProblem', () => {
+  test('accepts a normal and a minimal state', () => {
+    assert.equal(stateFileProblem({ tunnel: null, settings: {}, rules: [] }), null);
+    assert.equal(stateFileProblem({}), null);
+  });
+  for (const [bad, why] of [[null, /object/], [[], /object/], ['x', /object/], [{ rules: {} }, /rules/], [{ settings: 'x' }, /settings/], [{ settings: null }, /settings/]]) {
+    test(`rejects ${JSON.stringify(bad)}`, () => assert.match(stateFileProblem(bad), why));
+  }
+});
+
+describe('ruleFromBody input types', () => {
+  const ok = { hostname: 'a.example.com', service: 'http://a:80' };
+  test('a valid body passes', () => assert.equal(ruleFromBody(ok).hostname, 'a.example.com'));
+  for (const [patch, why] of [[{ enabled: 'false' }, /enabled/], [{ enabled: 0 }, /enabled/], [{ hostname: 5 }, /hostname/],
+    [{ service: ['x'] }, /service/], [{ note: {} }, /note/], [{ path: 1 }, /path/], [{ originRequest: 'x' }, /originRequest/], [{ originRequest: [] }, /originRequest/]]) {
+    test(`rejects ${JSON.stringify(patch)} with 400`, () => assert.throws(() => ruleFromBody({ ...ok, ...patch }), { status: 400, message: why }));
+  }
+  test('enabled true/false and originRequest null are fine', () => {
+    assert.equal(ruleFromBody({ ...ok, enabled: false }).enabled, false);
+    assert.deepEqual(ruleFromBody({ ...ok, originRequest: null }).originRequest, {});
+  });
 });

@@ -140,7 +140,8 @@
                 Use this for tunnels created with <code>cloudflared tunnel create</code>.</span></label>
             <label class="radio"><input type="radio" name="mode" value="remote">
               <span><b>Remote</b>: ingress rules are pushed to Cloudflare through the API and take effect immediately, with no restart.
-                <b>Required for tunnels created in the dashboard</b>, because their remote config overrides local ingress. Needs an API token.</span></label>
+                <b>Required for tunnels created in the dashboard</b>, because their remote config overrides local ingress. Needs an API token.
+                The first apply makes the tunnel remotely managed, and switching back to Local won't take effect for it.</span></label>
             <div id="mode-hint" class="hint"></div>
           </div>
 

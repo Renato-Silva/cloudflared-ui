@@ -5,6 +5,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
+import tls from 'node:tls';
 import { Resolver } from 'node:dns/promises';
 import fs from 'node:fs/promises';
 import { existsSync, createReadStream, readFileSync } from 'node:fs';
@@ -55,12 +56,31 @@ const DEFAULT_SETTINGS = {
 // Persisted so a failed/interrupted apply retries the restart even though the files no longer change.
 let state = { tunnel: null, settings: { ...DEFAULT_SETTINGS }, rules: [], lastApplied: null, restartPending: false };
 
+// What's wrong with a parsed state.json, or null if it is usable.
+function stateFileProblem(s) {
+  if (!s || typeof s !== 'object' || Array.isArray(s)) return 'not a JSON object';
+  if (s.rules !== undefined && !Array.isArray(s.rules)) return '"rules" is not a list';
+  if (s.settings !== undefined && (!s.settings || typeof s.settings !== 'object')) return '"settings" is not an object';
+  return null;
+}
+
 async function loadState() {
   await fs.mkdir(DATA_DIR, { recursive: true });
   if (existsSync(STATE_FILE)) {
-    const s = JSON.parse(await fs.readFile(STATE_FILE, 'utf8'));
-    state = { ...state, ...s, settings: { ...DEFAULT_SETTINGS, ...(s.settings || {}) } };
-    return;
+    let s, problem;
+    try { s = JSON.parse(await fs.readFile(STATE_FILE, 'utf8')); problem = stateFileProblem(s); }
+    catch (e) { problem = `not valid JSON: ${e.message}`; }
+    if (!problem) {
+      state = { ...state, ...s, settings: { ...DEFAULT_SETTINGS, ...(s.settings || {}) } };
+      return;
+    }
+    // Crashing here would put the container in a restart loop. Keep the bad file for inspection and
+    // recover what config.yml / credentials.json (written by the last apply) still hold.
+    const moved = `${STATE_FILE}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+    await fs.rename(STATE_FILE, moved);
+    console.error(`ERROR: ${STATE_FILE} is unusable (${problem}). Moved it to ${moved} and starting over: ` +
+      `services and the tunnel token are re-imported from ${CF_DIR}/config.yml if it exists. ` +
+      `The Cloudflare API token, notes, disabled services and unapplied changes are not recovered; the moved file may still contain them.`);
   }
   await importExisting();
   await saveState();
@@ -108,9 +128,35 @@ async function importExisting() {
       }
     }
     console.log(`Imported existing config.yml (${state.rules.length} rules)`);
+    const dropped = unsupportedImportKeys(cfg);
+    if (dropped.length) {
+      console.warn(`config.yml options cloudflared-ui doesn't manage were NOT imported and will be gone after the first apply: ${dropped.join(', ')}`);
+    }
   } catch (e) {
     console.warn('Could not import existing config.yml:', e.message);
   }
+}
+
+// Settings in an imported config.yml that the UI has no place for, as readable paths (e.g.
+// "ingress[app.example.com].originRequest.proxyAddress"). The importer drops them, so they get logged.
+const IMPORTED_TOP = new Set(['tunnel', 'credentials-file', 'metrics', 'loglevel', 'protocol', 'ingress', 'warp-routing', 'originRequest']);
+const IMPORTED_RULE = new Set(['hostname', 'path', 'service', 'originRequest']);
+function unsupportedImportKeys(cfg) {
+  const out = [];
+  const origin = (o, where, keepNone = false) => {
+    if (!o || typeof o !== 'object') return;
+    for (const k of Object.keys(o)) if (keepNone || !(k in ORIGIN_FIELDS || k === 'access')) out.push(`${where}originRequest.${k}`);
+  };
+  for (const k of Object.keys(cfg || {})) if (!IMPORTED_TOP.has(k)) out.push(k);
+  origin(cfg?.originRequest, '');
+  for (const r of Array.isArray(cfg?.ingress) ? cfg.ingress : []) {
+    if (!r || typeof r !== 'object') continue;
+    const catchAll = !r.hostname && !r.path;
+    const where = `ingress[${catchAll ? 'catch-all' : r.hostname || r.path}].`;
+    for (const k of Object.keys(r)) if (!IMPORTED_RULE.has(k)) out.push(where + k);
+    origin(r.originRequest, where, catchAll);   // the catch-all keeps only its service
+  }
+  return out;
 }
 
 function newRule(r) {
@@ -129,22 +175,27 @@ function newRule(r) {
 
 // Accepts a tunnel token (base64 JSON {a,t,s}), a `cloudflared tunnel run --token X`
 // command line, or the contents of a credentials JSON file.
+// Errors carry status 400: they describe bad user input, not a server fault.
 function parseTunnelInput(input) {
+  const bad = (msg) => Object.assign(new Error(msg), { status: 400 });
   let s = String(input || '').trim();
   const m = s.match(/--token[ =](\S+)/);
   if (m) s = m[1];
   let obj;
   if (s.startsWith('{')) {
-    obj = JSON.parse(s);
+    try { obj = JSON.parse(s); }
+    catch (e) { throw bad(`Credentials JSON is not valid JSON (${e.message})`); }
   } else {
     try { obj = JSON.parse(Buffer.from(s, 'base64').toString('utf8')); }
-    catch { throw new Error('Not a valid tunnel token or credentials JSON'); }
+    catch { throw bad('Not a valid tunnel token or credentials JSON'); }
   }
+  // Valid JSON that isn't an object (e.g. a token decoding to "null" or "5") would crash the field reads.
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw bad('Not a valid tunnel token or credentials JSON');
   const accountTag = obj.a || obj.AccountTag;
   const tunnelId = obj.t || obj.TunnelID;
   const secret = obj.s || obj.TunnelSecret;
-  if (!accountTag || !tunnelId || !secret) throw new Error('Token is missing account, tunnel ID or secret');
-  if (!/^[0-9a-f-]{36}$/i.test(tunnelId)) throw new Error('Tunnel ID in token is not a UUID');
+  if (!accountTag || !tunnelId || !secret) throw bad('Token is missing account, tunnel ID or secret');
+  if (typeof tunnelId !== 'string' || !/^[0-9a-f-]{36}$/i.test(tunnelId)) throw bad('Tunnel ID in token is not a UUID');
   return { accountTag, tunnelId, secret, endpoint: obj.e || obj.Endpoint || '' };
 }
 
@@ -279,15 +330,25 @@ const SERVICE_RE = /^((https?|tcp|ssh|rdp|smb):\/\/[^\s/]+\/?|unix(\+tls)?:\/\S+
 // both ways: JS accepts lookarounds/backreferences that make cloudflared fail to start, and rejects
 // Go-only syntax like (?i). So: reject what Go refuses, translate Go-only syntax to a JS equivalent,
 // then let JS RegExp check the overall structure (groups, quantifiers, classes).
-// Returns an error message, or null if the pattern is valid.
-function goRegexError(p) {
+//
+// Returns { error } when Go would reject the pattern. Otherwise { error: null, js, flags }: a JS pattern
+// that matches what Go matches, or js = null when the pattern is valid Go but has no exact JS equivalent
+// (scoped or mid-pattern flags, (?U), \p classes, negated POSIX classes, code points above U+FFFF).
+// Leading flags like (?i) become JS flags. The rule-matching code must then treat such a path as unknown.
+const POSIX_CLASSES = {
+  alnum: '0-9A-Za-z', alpha: 'A-Za-z', ascii: '\\x00-\\x7F', blank: '\\t ', cntrl: '\\x00-\\x1F\\x7F', digit: '0-9',
+  graph: '!-~', lower: 'a-z', print: ' -~', punct: '!-\\/:-@\\[-`{-~', space: '\\t\\n\\v\\f\\r ', upper: 'A-Z',
+  word: '0-9A-Za-z_', xdigit: '0-9A-Fa-f',
+};
+function translateGoRegex(p) {
   const HEX = /^[0-9a-fA-F]+$/;
-  let js = '', inClass = false;
+  const fail = (error) => ({ error, js: null, flags: '' });
+  let js = '', inClass = false, exact = true, flags = '';
   for (let i = 0; i < p.length; i++) {
     const c = p[i];
     if (c === '\\') {
       const n = p[i + 1];
-      if (n === undefined) return 'trailing backslash';
+      if (n === undefined) return fail('trailing backslash');
       if (n === 'Q' && !inClass) {                                  // \Q...\E literal text
         const end = p.indexOf('\\E', i + 2);
         js += p.slice(i + 2, end < 0 ? p.length : end).replace(/[\\^$.*+?()[\]{}|/-]/g, '\\$&');
@@ -295,28 +356,39 @@ function goRegexError(p) {
         continue;
       }
       if (n === 'x') {                                             // \xHH or \x{HHHH}
+        let hex;
         if (p[i + 2] === '{') {
           const end = p.indexOf('}', i + 3);
-          if (end < 0 || !HEX.test(p.slice(i + 3, end))) return `invalid escape \\x{…}`;
+          if (end < 0 || !HEX.test(p.slice(i + 3, end))) return fail('invalid escape \\x{…}');
+          hex = p.slice(i + 3, end);
           i = end;
         } else {
-          if (!HEX.test(p.slice(i + 2, i + 4)) || p.slice(i + 2, i + 4).length < 2) return 'invalid escape \\x (needs two hex digits)';
+          hex = p.slice(i + 2, i + 4);
+          if (!HEX.test(hex) || hex.length < 2) return fail('invalid escape \\x (needs two hex digits)');
           i += 3;
         }
-        js += 'x';
+        const cp = parseInt(hex, 16);
+        if (cp > 0x10FFFF) return fail('invalid escape \\x{…}');
+        if (cp <= 0xFFFF) js += '\\u' + cp.toString(16).padStart(4, '0');
+        else { js += 'x'; exact = false; }                          // would need the u flag, which changes other escapes
         continue;
       }
-      if (/[1-7]/.test(n) && !/[0-7]/.test(p[i + 2] || '')) return `backreference \\${n} is not supported by cloudflared`;
-      if (/[89]/.test(n)) return `backreference \\${n} is not supported by cloudflared`;
-      if (n === 'k') return 'named backreferences (\\k) are not supported by cloudflared';
+      if (/[1-7]/.test(n) && !/[0-7]/.test(p[i + 2] || '')) return fail(`backreference \\${n} is not supported by cloudflared`);
+      if (/[89]/.test(n)) return fail(`backreference \\${n} is not supported by cloudflared`);
+      if (n === 'k') return fail('named backreferences (\\k) are not supported by cloudflared');
       if ('AzbB'.includes(n)) {
-        if (inClass) return `\\${n} is not allowed inside [ ]`;
+        if (inClass) return fail(`\\${n} is not allowed inside [ ]`);
         js += n === 'A' ? '^' : n === 'z' ? '$' : '\\' + n;
         i++;
         continue;
       }
-      if (/[a-zA-Z]/.test(n) && !'afnrtvpPdDsSwW'.includes(n)) return `\\${n} is not supported by cloudflared (Go regexp)`;
-      if (n.charCodeAt(0) > 127) return `invalid escape \\${n}`;
+      if (/[a-zA-Z]/.test(n) && !'afnrtvpPdDsSwW'.includes(n)) return fail(`\\${n} is not supported by cloudflared (Go regexp)`);
+      if (n.charCodeAt(0) > 127) return fail(`invalid escape \\${n}`);
+      if (n === 'a') { js += '\\x07'; i++; continue; }               // bell; in JS \a is just "a"
+      if (n === 'p' || n === 'P') exact = false;                    // Unicode classes need the u flag in JS
+      // Go's \s is ASCII whitespace only; JS's also matches Unicode spaces.
+      if (n === 's') { js += inClass ? '\\t\\n\\f\\r ' : '[\\t\\n\\f\\r ]'; i++; continue; }
+      if (n === 'S') { if (inClass) exact = false; else { js += '[^\\t\\n\\f\\r ]'; i++; continue; } }
       js += c + n;
       i++;
       continue;
@@ -324,8 +396,12 @@ function goRegexError(p) {
     if (inClass) {
       if (p.startsWith('[:', i)) {                                 // POSIX class like [[:alpha:]]
         const end = p.indexOf(':]', i + 2);
-        if (end < 0) return 'unterminated [: :] class';
-        js += 'a';
+        if (end < 0) return fail('unterminated [: :] class');
+        const name = p.slice(i + 2, end);
+        const neg = name.startsWith('^');
+        const range = POSIX_CLASSES[neg ? name.slice(1) : name];
+        if (!range) return fail(`unknown character class [:${name}:]`);
+        if (neg) { js += 'a'; exact = false; } else js += range;
         i = end + 1;
         continue;
       }
@@ -342,26 +418,42 @@ function goRegexError(p) {
     }
     if (c === '(' && p[i + 1] === '?') {
       const rest = p.slice(i + 2);
-      if (/^(=|!|<=|<!)/.test(rest)) return 'lookahead/lookbehind ((?=, (?!, (?<=, (?<!) is not supported by cloudflared';
-      if (rest.startsWith('P=') || rest.startsWith('P>')) return 'named backreferences are not supported by cloudflared';
+      if (/^(=|!|<=|<!)/.test(rest)) return fail('lookahead/lookbehind ((?=, (?!, (?<=, (?<!) is not supported by cloudflared');
+      if (rest.startsWith('P=') || rest.startsWith('P>')) return fail('named backreferences are not supported by cloudflared');
       const pn = rest.match(/^P<(\w+)>/);
       if (pn) { js += `(?<${pn[1]}>`; i += 1 + pn[0].length; continue; }
       const fl = rest.match(/^([a-zA-Z]*)(?:-([a-zA-Z]*))?([):])/);
       if (fl && (fl[1] || fl[2] !== undefined)) {                  // inline flags (?i) / (?i:…) / (?-s)
-        if (!/^[imsU]*$/.test(fl[1] + (fl[2] || ''))) return `unsupported flag in (?${fl[0]}`;
+        if (!/^[imsU]*$/.test(fl[1] + (fl[2] || ''))) return fail(`unsupported flag in (?${fl[0]}`);
+        // Flags set at the very start, for the whole pattern, map to JS flags; anything else has no JS equivalent.
+        const whole = js === '' && fl[3] === ')' && fl[2] === undefined && !fl[1].includes('U');
+        if (whole) { for (const f of fl[1]) if (!flags.includes(f)) flags += f; } else exact = false;
         js += fl[3] === ':' ? '(?:' : '';
         i += 1 + fl[0].length;
         continue;
       }
     }
+    // Go's . excludes only \n (nothing with the s flag); JS's also excludes \r, U+2028 and U+2029.
+    if (c === '.') { js += flags.includes('s') ? '[^]' : '[^\\n]'; continue; }
     if (c === '{') {
       const m = p.slice(i).match(/^\{(\d+)(?:,(\d*))?\}/);
-      if (m && (Number(m[1]) > 1000 || Number(m[2] || 0) > 1000)) return 'repeat count above 1000';
+      if (m && (Number(m[1]) > 1000 || Number(m[2] || 0) > 1000)) return fail('repeat count above 1000');
     }
     js += c;
   }
-  try { new RegExp(js); } catch (e) { return e.message.replace(/^Invalid regular expression: \/.*\/[a-z]*: /, ''); }
-  return null;
+  try { new RegExp(js, flags); } catch (e) { return fail(e.message.replace(/^Invalid regular expression: \/.*\/[a-z]*: /, '')); }
+  return { error: null, js: exact ? js : null, flags };
+}
+
+// Error message if Go would reject the pattern, or null if it is valid.
+const goRegexError = (p) => translateGoRegex(p).error;
+
+// A JS RegExp that matches like cloudflared's Go regexp, or null if the pattern is invalid or can't be
+// translated exactly. Never compile the raw path with new RegExp(): (?i) throws there, (?s) is rejected,
+// and [[:alpha:]] means something else.
+function goRegExp(p) {
+  const t = translateGoRegex(p);
+  return t.js === null ? null : new RegExp(t.js, t.flags);
 }
 
 function validateRule(r) {
@@ -562,7 +654,20 @@ async function dnsPublicCheck(hostname) {
   }
 }
 
-const dnsHostnames = () => [...new Set(state.rules.filter((r) => r.enabled && r.hostname).map((r) => r.hostname))];
+// Whether Cloudflare holds the tunnel's configuration. config_src replaces the deprecated remote_config.
+const isRemotelyManaged = (t) => (t?.config_src ? t.config_src === 'cloudflare' : !!t?.remote_config);
+
+// A remotely-managed tunnel in Local mode silently ignores config.yml: cloudflared starts its config at
+// version -1 and replaces the local ingress wholesale with any configuration the edge sends (version >= 0).
+// That happens after a Remote-mode apply too, since pushing a configuration makes the tunnel remotely managed.
+function localModeConflict(mode, remotelyManaged) {
+  if (mode !== 'local' || !remotelyManaged) return null;
+  return 'This tunnel is remotely managed: Cloudflare holds a configuration for it (from the dashboard or an earlier ' +
+    'Remote-mode apply), and cloudflared uses that instead of the services in config.yml. Changes made in Local mode ' +
+    'have no effect. Switch to Remote mode, or use a new tunnel created with "cloudflared tunnel create".';
+}
+
+const dnsHostnames = () =>[...new Set(state.rules.filter((r) => r.enabled && r.hostname).map((r) => r.hostname))];
 
 // --------------------------------------------------------------- apply ----
 
@@ -640,6 +745,14 @@ async function apply() {
       ? `Wrote ${[cfgChanged && 'config.yml', credChanged && 'credentials.json'].filter(Boolean).join(' and ')}`
       : 'Local files already up to date');
     if (cfgChanged || credChanged) { state.restartPending = true; await saveState(); }
+
+    // Local mode on a remotely-managed tunnel: the files are written, but cloudflared won't use their ingress.
+    // Only knowable with an API token; a failed lookup just skips the check.
+    if (!desired.remote && state.settings.cfApiToken) {
+      const edge = await edgeInfo().catch(() => null);
+      const conflict = localModeConflict('local', edge?.remoteConfig);
+      if (conflict) step(false, conflict);
+    }
 
     if (desired.remote) {
       await cf('PUT', `/accounts/${tunnel.accountTag}/cfd_tunnel/${tunnel.tunnelId}/configurations`, { config: desired.remote });
@@ -898,7 +1011,8 @@ route('POST', '/api/cf/verify', async () => {
   if (state.tunnel) {
     try {
       const t = await cf('GET', `/accounts/${state.tunnel.accountTag}/cfd_tunnel/${state.tunnel.tunnelId}`);
-      out.tunnel = { name: t.result.name, remoteConfig: t.result.remote_config, status: t.result.status };
+      out.tunnel = { name: t.result.name, remoteConfig: isRemotelyManaged(t.result), status: t.result.status };
+      out.modeConflict = localModeConflict(state.settings.mode, out.tunnel.remoteConfig);
     } catch (e) {
       out.tunnelError = /not authorized|authentication|10000|1001\b/i.test(e.message)
         ? `The token is missing the account-level permission "Cloudflare Tunnel" (Read or Edit) for account ${state.tunnel.accountTag}. Zone permissions don't cover tunnels; add an Account policy with Cloudflare Tunnel to the token.`
@@ -910,6 +1024,12 @@ route('POST', '/api/cf/verify', async () => {
 });
 
 function ruleFromBody(body, base = {}) {
+  // Wrong types used to crash (hostname: 5 → .trim is not a function → 500) or slip through
+  // (enabled: "false" is truthy, so the rule stayed on).
+  const typeErrs = ['hostname', 'path', 'service', 'note'].filter((k) => body[k] !== undefined && typeof body[k] !== 'string').map((k) => `${k} must be a string`);
+  if (body.enabled !== undefined && typeof body.enabled !== 'boolean') typeErrs.push('enabled must be true or false');
+  if (body.originRequest != null && (typeof body.originRequest !== 'object' || Array.isArray(body.originRequest))) typeErrs.push('originRequest must be an object');
+  if (typeErrs.length) throw Object.assign(new Error(typeErrs.join('\n')), { status: 400 });
   const r = newRule({ ...base, ...body, originRequest: body.originRequest ?? base.originRequest });
   r.id = base.id || r.id;
   const errs = validateRule(r);
@@ -921,7 +1041,10 @@ route('POST', '/api/rules', async (req, res, { body }) => {
   const r = ruleFromBody(body);
   // Undo of a delete sends the old id back: keep it, so health/DNS state and the change summary line up.
   if (typeof body.id === 'string' && /^[0-9a-f-]{36}$/i.test(body.id) && !state.rules.some((x) => x.id === body.id)) r.id = body.id;
-  if (Number.isInteger(body.index)) state.rules.splice(body.index, 0, r); else state.rules.push(r);
+  // index: where to insert (Duplicate puts the copy after the original, Undo restores the old position).
+  // Clamped: splice() counts a negative index from the end, and an undo after other deletes may be past it.
+  if (Number.isInteger(body.index)) state.rules.splice(Math.min(Math.max(body.index, 0), state.rules.length), 0, r);
+  else state.rules.push(r);
   await saveState();
   return publicState();
 });
@@ -940,11 +1063,17 @@ route('DELETE', '/api/rules/:id', async (req, res, { params }) => {
   return publicState();
 });
 
+// The rules in the order given by ids, which must name every rule exactly once. Checking only the
+// length let [A, A] through for rules [A, B]: B was dropped and A stored twice under one id.
+function reorderRules(rules, ids) {
+  const byId = new Map(rules.map((r) => [r.id, r]));
+  const ok = Array.isArray(ids) && ids.length === rules.length && new Set(ids).size === ids.length && ids.every((id) => byId.has(id));
+  if (!ok) throw Object.assign(new Error('Reorder list must name every rule exactly once'), { status: 400 });
+  return ids.map((id) => byId.get(id));
+}
+
 route('POST', '/api/rules/reorder', async (req, res, { body }) => {
-  const byId = new Map(state.rules.map((r) => [r.id, r]));
-  const ordered = (body.ids || []).map((id) => byId.get(id)).filter(Boolean);
-  if (ordered.length !== state.rules.length) throw Object.assign(new Error('Reorder list does not match rules'), { status: 400 });
-  state.rules = ordered;
+  state.rules = reorderRules(state.rules, body.ids);
   await saveState();
   return publicState();
 });
@@ -965,7 +1094,7 @@ async function edgeInfo() {
   const gen = cfGen;
   const t = (await cf('GET', `/accounts/${state.tunnel.accountTag}/cfd_tunnel/${state.tunnel.tunnelId}`)).result;
   const data = {
-    name: t.name, status: t.status, remoteConfig: t.remote_config,
+    name: t.name, status: t.status, remoteConfig: isRemotelyManaged(t),
     colos: [...new Set((t.connections || []).map((c) => c.colo_name))],
   };
   if (gen === cfGen) edgeCache = { at: Date.now(), key, data };
@@ -1002,7 +1131,7 @@ route('GET', '/api/status', async () => {
 const PROBE_TIMEOUT = 5000;
 const DEFAULT_PORTS = { 'http:': 80, 'https:': 443, 'ssh:': 22, 'rdp:': 3389, 'smb:': 445 };
 
-function probeHttp(urlStr, { insecure = false, hostHeader, servername } = {}) {
+function probeHttp(urlStr, { insecure = false, hostHeader, servername, ca } = {}) {
   return new Promise((resolve) => {
     const u = new URL(urlStr);
     const mod = u.protocol === 'https:' ? https : http;
@@ -1012,7 +1141,9 @@ function probeHttp(urlStr, { insecure = false, hostHeader, servername } = {}) {
     if (hostHeader) headers.Host = hostHeader;
     const req = mod.request(u, {
       method: 'GET', timeout: PROBE_TIMEOUT, headers, rejectUnauthorized: !insecure,
-      ...(servername ? { servername } : {}),
+      // servername '' = no SNI (IP origins). Left undefined, Node derives it from the Host header.
+      ...(servername !== undefined ? { servername } : {}),
+      ...(ca ? { ca } : {}),
     }, (res) => {
       resolve({ code: res.statusCode, ms: ms(), cfRay: res.headers['cf-ray'] || null });
       res.destroy();
@@ -1038,9 +1169,35 @@ const ERR_TEXT = {
   ECONNREFUSED: 'Connection refused', ENOTFOUND: 'Host not found', EAI_AGAIN: 'DNS lookup failed',
   TIMEOUT: 'Timed out', EHOSTUNREACH: 'Host unreachable', ECONNRESET: 'Connection reset',
   CERT_HAS_EXPIRED: 'Certificate expired', DEPTH_ZERO_SELF_SIGNED_CERT: 'Self-signed certificate',
-  ERR_TLS_CERT_ALTNAME_INVALID: 'Certificate name mismatch',
+  ERR_TLS_CERT_ALTNAME_INVALID: 'Certificate name mismatch', CERT_NOT_YET_VALID: 'Certificate not yet valid',
+  SELF_SIGNED_CERT_IN_CHAIN: 'Self-signed certificate in chain', UNABLE_TO_VERIFY_LEAF_SIGNATURE: 'Certificate issuer not trusted',
+  UNABLE_TO_GET_ISSUER_CERT_LOCALLY: 'Certificate issuer not trusted', UNABLE_TO_GET_ISSUER_CERT: 'Certificate issuer not trusted',
+  CERT_UNTRUSTED: 'Certificate not trusted', CERT_REVOKED: 'Certificate revoked',
 };
 const errText = (e) => ERR_TEXT[e] || e;
+
+// Certificate verification failures: the origin answers, but cloudflared (which verifies unless
+// noTLSVerify is set) refuses it, so visitors get a 502.
+const TLS_CERT_ERRORS = new Set([
+  'CERT_HAS_EXPIRED', 'CERT_NOT_YET_VALID', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY', 'UNABLE_TO_GET_ISSUER_CERT',
+  'ERR_TLS_CERT_ALTNAME_INVALID', 'CERT_UNTRUSTED', 'CERT_REVOKED', 'CERT_SIGNATURE_FAILURE', 'CERT_CHAIN_TOO_LONG',
+]);
+
+// TLS settings that make the probe verify the origin the way cloudflared does: against the public CAs
+// plus caPool, using originServerName (else the service URL's host) as the name. caPool is a path inside
+// the cloudflared container; it can be read here only if it lies in the shared config directory.
+async function originTls(u, or) {
+  if (or.noTLSVerify) return { insecure: true };
+  const host = u.hostname.replace(/^\[|\]$/g, '');
+  const servername = or.originServerName || (net.isIP(host) ? '' : host);
+  if (!or.caPool) return { servername };
+  const rel = path.posix.relative(CF_DIR_REMOTE, or.caPool);
+  const local = rel && !rel.startsWith('..') && !path.posix.isAbsolute(rel) ? path.join(CF_DIR, rel) : null;
+  const pem = local && await fs.readFile(local, 'utf8').catch(() => null);
+  if (!pem) return { insecure: true, servername, unchecked: `certificate not checked: the CA pool ${or.caPool} isn't readable from the UI container` };
+  return { servername, ca: [...tls.rootCertificates, pem] };
+}
 
 // Health of the origin, probed from this container (same Docker network as cloudflared in the default compose).
 async function checkOrigin(r) {
@@ -1051,9 +1208,15 @@ async function checkOrigin(r) {
   const or = { ...state.settings.originRequest, ...r.originRequest };
   const note = /^(localhost|127\.|\[?::1)/.test(u.hostname) ? ' (localhost is checked from the UI container, not cloudflared)' : '';
   if (u.protocol === 'http:' || u.protocol === 'https:') {
-    const res = await probeHttp(svc, { insecure: true, hostHeader: or.httpHostHeader, servername: or.originServerName });
+    const t = u.protocol === 'https:' ? await originTls(u, or) : {};
+    const res = await probeHttp(svc, { insecure: t.insecure, hostHeader: or.httpHostHeader, servername: t.servername, ca: t.ca });
+    if (TLS_CERT_ERRORS.has(res.error)) {
+      return { state: 'degraded', ms: res.ms, detail: `${errText(res.error)}: cloudflared will refuse this origin (visitors get a 502). ` +
+        `Fix the certificate, set a CA pool or origin server name, or turn on "No TLS verify" for this service.${note}` };
+    }
     if (res.error) return { state: 'down', detail: errText(res.error) + note, ms: res.ms };
-    return { state: res.code >= 500 ? 'degraded' : 'up', code: res.code, ms: res.ms, detail: `HTTP ${res.code}${note}` };
+    const extra = t.unchecked ? ` (${t.unchecked})` : '';
+    return { state: res.code >= 500 ? 'degraded' : 'up', code: res.code, ms: res.ms, detail: `HTTP ${res.code}${extra}${note}` };
   }
   const port = Number(u.port) || DEFAULT_PORTS[u.protocol];
   if (!port) return { state: 'na', detail: 'No port to check' };
@@ -1068,20 +1231,24 @@ async function checkOrigin(r) {
 // (^/api, /api/.*, ^/static/, \.php$-free literals); anything fancier is not guessed.
 function samplePath(rx) {
   if (!rx) return '/';
-  const lit = rx.replace(/^\^/, '').replace(/(\.\*)?\$?$/, '').replace(/\\([./-])/g, '$1');
+  const lit = rx.replace(/^(\(\?[ims]+\))+/, '').replace(/^\^/, '').replace(/(\.\*)?\$?$/, '').replace(/\\([./-])/g, '$1');
   if (!/^\/[\w./~-]*$/.test(lit)) return null;
-  try { return new RegExp(rx).test(lit) ? lit : null; } catch { return null; }
+  return goRegExp(rx)?.test(lit) ? lit : null;
 }
 
 const hostMatches = (pattern, host) => !pattern || pattern === host || (pattern.startsWith('*.') && host.endsWith(pattern.slice(1)));
 
-// The rule cloudflared would actually pick for host+path (first match wins), or undefined.
+// The rule cloudflared would actually pick for host+path (first match wins): { rule }, or {} if none.
+// If a rule whose path can't be evaluated here comes first, the answer isn't known: { rule, unsure: true }.
 function firstMatchingRule(host, p) {
-  return state.rules.find((x) => {
-    if (!x.enabled || !hostMatches(x.hostname, host)) return false;
-    if (!x.path) return true;
-    try { return new RegExp(x.path).test(p); } catch { return false; }
-  });
+  for (const x of state.rules) {
+    if (!x.enabled || !hostMatches(x.hostname, host)) continue;
+    if (!x.path) return { rule: x };
+    const re = goRegExp(x.path);
+    if (!re) return { rule: x, unsure: true };
+    if (re.test(p)) return { rule: x };
+  }
+  return {};
 }
 
 async function checkPublic(r) {
@@ -1090,9 +1257,12 @@ async function checkPublic(r) {
   if (!/^(https?:|unix|http_status:|hello_world)/.test(r.service)) return { state: 'na', detail: 'Non-HTTP service (needs cloudflared access on the client)' };
   const p = samplePath(r.path);
   if (p === null) return { state: 'na', detail: `Can't derive a URL from path regex "${r.path}" to check` };
-  const winner = firstMatchingRule(r.hostname, p);
+  const { rule: winner, unsure } = firstMatchingRule(r.hostname, p);
   if (winner && winner.id !== r.id) {
-    return { state: 'na', detail: `https://${r.hostname}${p} is handled by an earlier rule (${winner.hostname || '*'}${winner.path ? ' ' + winner.path : ''} → ${winner.service}); move this rule up?` };
+    const name = `${winner.hostname || '*'}${winner.path ? ' ' + winner.path : ''}`;
+    return { state: 'na', detail: unsure
+      ? `Can't tell whether the earlier rule ${name} handles https://${r.hostname}${p}: its path regex has no exact JavaScript equivalent to test it with`
+      : `https://${r.hostname}${p} is handled by an earlier rule (${name} → ${winner.service}); move this rule up?` };
   }
   const res = await probeHttp(`https://${r.hostname}${p}`);
   if (res.error) return { state: 'down', detail: errText(res.error), ms: res.ms };
@@ -1116,11 +1286,22 @@ function overallState(o, p) {
 }
 
 const healthCache = new Map(); // rule id -> { at, sig, result }; only enabled rules are kept
+
+// Cache key for a rule's health result: everything the result depends on. Besides the rule itself that is
+// the default origin settings (merged into the origin probe) and, for "handled by an earlier rule", which
+// rules are enabled, in what order, with what host and path. Keying on rule ids alone kept that verdict
+// for up to 20 s after an earlier rule was disabled or edited.
+function healthSig(r) {
+  return JSON.stringify([
+    r.hostname, r.path, r.service, r.originRequest, state.settings.originRequest,
+    state.rules.filter((x) => x.enabled).map((x) => [x.id, x.hostname, x.path]),
+  ]);
+}
 route('GET', '/api/health', async (req, res, { query }) => {
   const force = query.get('force') === '1';
   const rules = state.rules.filter((r) => r.enabled);
   const results = await Promise.all(rules.map(async (r) => {
-    const sig = JSON.stringify([r.hostname, r.path, r.service, r.originRequest, state.rules.map((x) => x.id)]);
+    const sig = healthSig(r);
     const c = healthCache.get(r.id);
     if (!force && c && c.sig === sig && Date.now() - c.at < 20000) return c.result;
     const [origin, pub] = await Promise.all([checkOrigin(r).catch((e) => ({ state: 'down', detail: e.message })), checkPublic(r)]);
@@ -1208,6 +1389,8 @@ function hostAllowed(hostHeader) {
   return UI_ALLOWED_HOSTS.some((a) => a === h || (a.startsWith('*.') && h.endsWith(a.slice(1))));
 }
 
+const isJsonContentType = (ct) => String(ct || '').split(';')[0].trim().toLowerCase() === 'application/json';
+
 async function handle(req, res) {
   if (!hostAllowed(req.headers.host)) {
     res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -1224,7 +1407,9 @@ async function handle(req, res) {
     if (!r) return send(res, 404, { error: 'Not found' });
     if (!r.open && !isAuthed(req)) return send(res, 401, { error: 'Not logged in' });
     // CSRF guard: state-changing requests must be JSON (not sendable cross-site without CORS).
-    if (req.method !== 'GET' && !(req.headers['content-type'] || '').includes('application/json')) {
+    // Compare the media type itself: "text/plain; x=application/json" is still text/plain to the
+    // browser, which sends it cross-site without a preflight.
+    if (req.method !== 'GET' && !isJsonContentType(req.headers['content-type'])) {
       return send(res, 415, { error: 'Content-Type must be application/json' });
     }
     try {
@@ -1245,7 +1430,8 @@ async function handle(req, res) {
   // static files
   const rel = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
   const file = path.normalize(path.join(PUBLIC_DIR, rel));
-  if (!file.startsWith(PUBLIC_DIR) || !existsSync(file) || !(await fs.stat(file)).isFile()) {
+  // Compare with the separator: a bare prefix check would also accept a sibling like public-old/.
+  if (!file.startsWith(PUBLIC_DIR + path.sep) || !existsSync(file) || !(await fs.stat(file)).isFile()) {
     res.writeHead(404); return res.end('Not found');
   }
   res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
@@ -1290,7 +1476,10 @@ if (isMain) {
 export {
   parseTunnelInput, tokenOf, cleanOrigin, fromCfOrigin, toCfOrigin, parseDuration, goRegexError,
   buildIngress, buildConfigYml, buildRemoteConfig, buildCredentials, validateRule, validateAll,
-  samplePath, demuxLogs, DEFAULT_SETTINGS, changeSummary, lineDiff,
+  samplePath, demuxLogs, DEFAULT_SETTINGS, changeSummary, lineDiff, isJsonContentType, reorderRules,
+  isRemotelyManaged, localModeConflict, checkOrigin, healthSig,
+  translateGoRegex, goRegExp, firstMatchingRule, unsupportedImportKeys, stateFileProblem, ruleFromBody,
+  loadState, server,
 };
 // Test hook: the build/validate functions read the module-level `state`.
 export const _setStateForTests = (s) => { state = s; };
