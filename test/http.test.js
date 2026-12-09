@@ -120,7 +120,14 @@ describe('HTTP API', () => {
       assert.equal(r.json.settings.loglevel, 'warn');
     });
     test('invalid JSON gets 400', async () => assert.equal((await req('PUT', '/api/settings', { raw: '{nope' })).status, 400));
-    test('a body over 1 MB gets 413', async () => assert.equal((await req('PUT', '/api/settings', { raw: JSON.stringify({ x: 'a'.repeat(1.1e6) }) })).status, 413));
+    test('a body over 1 MB gets 413, and the connection is closed rather than reused', async () => {
+      // The rest of the upload is never read, so reusing the connection used to hang the next request
+      // until the 5 s keep-alive timeout reset it (the next test then failed with ECONNRESET).
+      const r = await req('PUT', '/api/settings', { raw: JSON.stringify({ x: 'a'.repeat(1.1e6) }) });
+      assert.equal(r.status, 413);
+      assert.equal(r.headers.get('connection'), 'close');
+      assert.equal((await req('GET', '/api/session')).status, 200);
+    });
     test('an unknown API route gets 404', async () => assert.equal((await req('GET', '/api/nope')).status, 404));
     test('a malformed URL parameter gets 400', async () => assert.equal((await req('DELETE', '/api/rules/%E0')).status, 400));
     test('the API token is never sent to the browser', async () => {

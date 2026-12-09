@@ -1354,17 +1354,34 @@ function send(res, status, obj) {
   res.end(body);
 }
 
-async function readBody(req) {
-  const chunks = [];
-  let size = 0;
-  for await (const c of req) {
-    size += c.length;
-    if (size > 1e6) throw Object.assign(new Error('Body too large'), { status: 413 });
-    chunks.push(c);
-  }
-  if (!chunks.length) return {};
-  try { return JSON.parse(Buffer.concat(chunks).toString()); }
-  catch { throw Object.assign(new Error('Invalid JSON'), { status: 400 }); }
+const MAX_BODY = 1e6;
+
+// Too large: answer 413 at once, but keep draining (and discarding) the rest of the upload. Throwing out of
+// a `for await` over req used to tear the request stream down mid-upload while the connection stayed
+// keep-alive, so the client's next request on that connection hung until the 5 s keep-alive timeout reset
+// it. The 413 also carries Connection: close (see tooLarge in handle) so that connection is never reused.
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0, tooLarge = false;
+    req.on('data', (c) => {
+      if (tooLarge) return;
+      size += c.length;
+      if (size > MAX_BODY) {
+        tooLarge = true;
+        chunks.length = 0;
+        return reject(Object.assign(new Error('Body too large'), { status: 413, closeConnection: true }));
+      }
+      chunks.push(c);
+    });
+    req.on('error', reject);
+    req.on('end', () => {
+      if (tooLarge) return;
+      if (!chunks.length) return resolve({});
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString())); }
+      catch { reject(Object.assign(new Error('Invalid JSON'), { status: 400 })); }
+    });
+  });
 }
 
 const server = http.createServer((req, res) => {
@@ -1422,6 +1439,7 @@ async function handle(req, res) {
       send(res, 200, await r.handler(req, res, { body, params, query: url.searchParams }));
     } catch (e) {
       if (!e.status || e.status >= 500) console.error(e);
+      if (e.closeConnection) res.setHeader('Connection', 'close');   // tooLarge: the rest of the upload is unread
       send(res, e.status || 500, { error: e.message, details: e.details, steps: e.steps });
     }
     return;
