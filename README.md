@@ -9,6 +9,18 @@ A small web UI that sits next to your `cloudflared` container and manages it:
 - **Status and logs**: container state, edge connections (via the cloudflared metrics endpoint), live logs.
 - **Settings**: catch-all service, log level, protocol, WARP routing, default origin options.
 
+![Overview: tunnel status, edge connections and a health check for each service](docs/screenshots/overview.png)
+
+| Services | Logs |
+|---|---|
+| ![Services: ingress rules with DNS status](docs/screenshots/services.png) | ![Logs: live cloudflared output with level filters](docs/screenshots/logs.png) |
+
+| Tunnel & token |
+|---|
+| ![Tunnel & token: current tunnel and token rotation](docs/screenshots/tunnel.png) |
+
+<sub>Screenshots use example hostnames and a demo tunnel.</sub>
+
 ## Run
 
 The UI restarts cloudflared and reads its logs through the Docker API. It never gets the Docker socket itself:
